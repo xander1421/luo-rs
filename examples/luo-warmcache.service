@@ -1,0 +1,14 @@
+[Unit]
+Description=LUO Warm RAM Cache Daemon (systemd 262 LUOSession= + /dev/liveupdate)
+ConditionPathExists=/dev/liveupdate
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/luo-warmcache systemd-daemon warm-cache 64
+LUOSession=warm-cache
+FileDescriptorStorePreserve=yes
+FileDescriptorStoreMax=4
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

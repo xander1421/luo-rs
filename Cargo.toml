@@ -1,0 +1,14 @@
+[package]
+name = "luo-rs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Zero-dependency Rust interface for Linux Live Update Orchestrator (/dev/liveupdate) and systemd 262 LUOSession="
+
+[lib]
+name = "luo_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "luo-warmcache"
+path = "src/main.rs"
