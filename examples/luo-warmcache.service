@@ -3,7 +3,11 @@ Description=LUO Warm RAM Cache Daemon (systemd 262 LUOSession= + /dev/liveupdate
 ConditionPathExists=/dev/liveupdate
 
 [Service]
-Type=simple
+# Type=notify + NotifyAccess=main are required so systemd exports NOTIFY_SOCKET
+# for READY=1, FDSTORE=1, and FDSTOREREMOVE=1 (Type=simple defaults to NotifyAccess=none;
+# see systemd.service(5) and sd_notify(3)).
+Type=notify
+NotifyAccess=main
 ExecStart=/usr/local/bin/luo-warmcache systemd-daemon warm-cache 64
 LUOSession=warm-cache
 FileDescriptorStorePreserve=yes

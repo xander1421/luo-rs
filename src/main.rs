@@ -1,37 +1,47 @@
 //! `luo-warmcache`: Linux Live Update Orchestrator (`LUO`) warm-RAM cache helper.
 //!
 //! Modes:
-//! - `preserve <session> <size_mib> [pci_dev_path]`:
+//! - `preserve <session> <size_mib> [--hold] [pci_dev_path ...]`:
 //!   Preserves a deterministic `<size_mib>` MiB RAM `memfd` (and optional PCI LUO
-//!   device fd) using either a `systemd` 262 `LUOSession=<session>` passed via
-//!   `LISTEN_FDS`/`LISTEN_FDNAMES` or a direct `/dev/liveupdate` session, then
-//!   prints its real SHA-256 digest.
-//! - `retrieve <session> <size_mib> [pci]`:
-//!   Retrieves the preserved `memfd` (and optional PCI LUO fd) across real `kexec`,
-//!   verifies every byte and SHA-256 digest against the deterministic payload, and
-//!   finishes the LUO session.
-//! - `rearm <session> <size_mib> [pci_dev_path ...]`:
+//!   device fds) using a `systemd` 262 `LUOSession=<session>` passed via
+//!   `LISTEN_FDS`/`LISTEN_FDNAMES`, a `NOTIFY_SOCKET` FD-store handoff, or a direct
+//!   `/dev/liveupdate` session held alive with `--hold`, then prints its real
+//!   FIPS 180-4 SHA-256 digest. Refuses to exit and drop an unowned outgoing session.
+//! - `retrieve <session> <size_mib> [pci|<count>]`:
+//!   Retrieves the preserved `memfd` (and optional PCI LUO fds) across real `kexec`,
+//!   verifies exact size, every byte, and SHA-256 digest, and finishes the session.
+//! - `rearm <session> <size_mib> [--hold] [pci_dev_path ...]`:
 //!   Multi-hop Live Update handoff: retrieves & verifies the incoming preserved
 //!   `memfd` (and optional PCI LUO fds), calls `LIVEUPDATE_SESSION_FINISH` and
 //!   closes the incoming session, creates a fresh outgoing LUO session with the
 //!   same kernel session name, re-preserves the exact same `memfd` and PCI fds,
-//!   and pushes the new outgoing session FD via `NOTIFY_SOCKET` (`FDSTORE=1`).
+//!   and requires either successful `NOTIFY_SOCKET` (`FDSTORE=1`) handoff or
+//!   `--hold` so the new outgoing session is never silently dropped on exit.
 //! - `systemd-daemon <fd_name> <size_mib>`:
-//!   Runs under `systemd` 262 with `LUOSession=<fd_name>` and
-//!   `FileDescriptorStorePreserve=yes`: on warm restore retrieves & verifies RAM,
-//!   finishes the incoming session, creates a fresh outgoing session, re-arms it,
-//!   and updates systemd's FD store via `NOTIFY_SOCKET`.
+//!   Runs under `systemd` 262 (`Type=notify`, `NotifyAccess=main`, `LUOSession=<fd_name>`,
+//!   `FileDescriptorStorePreserve=yes`): classifies incoming vs cold outgoing sessions
+//!   strictly by errno (`ENOENT`/`EINVAL` only), propagates real restore errors,
+//!   re-arms a fresh outgoing session on warm restore, pushes it to FDSTORE, and
+//!   signals `READY=1`.
 
 use luo_rs::sha256::{Sha256, hex};
-use luo_rs::{LiveUpdate, LuoSession, create_memfd, sd_notify_fdstore, sd_notify_fdstore_remove};
+use luo_rs::{
+    LiveUpdate, LuoSession, create_memfd, sd_notify_fdstore, sd_notify_fdstore_remove,
+    sd_notify_ready,
+};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::FromRawFd;
 use std::process::ExitCode;
+use std::time::Duration;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const TOKEN_WARM_MEMFD: u64 = 0x5741_524D_0001;
 const TOKEN_PCI_DEV: u64 = 0x5741_524D_0002;
+const ENOENT: i32 = 2;
+const EINVAL: i32 = 22;
+
+const USAGE: &str = "usage: luo-warmcache <preserve|retrieve|rearm|systemd-daemon> <session> <size_mib> [--hold] [pci|<count>|pci_dev_path ...]";
 
 fn fill_deterministic(buf: &mut [u8], offset: u64) {
     for (i, slot) in buf.iter_mut().enumerate() {
@@ -94,26 +104,56 @@ fn verify_memfd(file: &mut File, total_bytes: u64) -> io::Result<[u8; 32]> {
     Ok(ah)
 }
 
-fn acquire_session(name: &str, retrieve: bool) -> io::Result<(LuoSession, &'static str)> {
+fn acquire_session(name: &str, retrieve: bool) -> io::Result<(LuoSession, &'static str, bool)> {
     if let Some(sess) = LuoSession::from_systemd(name)? {
-        return Ok((sess, "systemd-LISTEN_FDS"));
+        return Ok((sess, "systemd-LISTEN_FDS", true));
     }
-    let luo = LiveUpdate::open()?;
+    let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))?;
     let sess = if retrieve {
         luo.retrieve_session(name)?
     } else {
         luo.create_session(name)?
     };
-    Ok((sess, "/dev/liveupdate"))
+    Ok((sess, "/dev/liveupdate", false))
+}
+
+fn parse_pci_count(raw: Option<&String>) -> io::Result<usize> {
+    match raw {
+        None => Ok(0),
+        Some(s) if s == "pci" => Ok(1),
+        Some(s) => s.parse::<usize>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid PCI count '{s}' (expected 'pci' or non-negative integer)"),
+            )
+        }),
+    }
+}
+
+fn split_hold_flag(rest: &[String]) -> (bool, Vec<&str>) {
+    let mut hold = false;
+    let mut paths = Vec::new();
+    for item in rest {
+        if item == "--hold" {
+            hold = true;
+        } else {
+            paths.push(item.as_str());
+        }
+    }
+    (hold, paths)
+}
+
+fn hold_forever(sess: LuoSession, _mfd: File, _pci: Vec<File>) -> ! {
+    let _keep = (sess, _mfd, _pci);
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
 }
 
 fn run() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "usage: luo-warmcache <preserve|retrieve|systemd-daemon> <session> <size_mib> [pci_dev_path]",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
     }
     let cmd = args[1].as_str();
     let session_name = args[2].as_str();
@@ -127,40 +167,49 @@ fn run() -> io::Result<()> {
 
     match cmd {
         "preserve" => {
-            let (sess, source) = acquire_session(session_name, false)?;
+            let (hold, pci_paths) = split_hold_flag(&args[4..]);
+            let (sess, source, externally_owned) = acquire_session(session_name, false)?;
             let kernel_name = sess.name()?;
             let mut mfd = create_memfd("luo-rs-warmcache")?;
             let digest = populate_memfd(&mut mfd, total_bytes)?;
             sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
-            let mut _pci_kept: Vec<File> = Vec::new();
-            for (idx, pci_path) in args.iter().skip(4).enumerate() {
+            let mut pci_kept: Vec<File> = Vec::new();
+            for (idx, pci_path) in pci_paths.iter().enumerate() {
                 let token = TOKEN_PCI_DEV + idx as u64;
                 let pf = OpenOptions::new().read(true).write(true).open(pci_path)?;
                 sess.preserve_fd(&pf, token)?;
                 println!("LUO-RS: preserved PCI device {pci_path} (token=0x{token:x})");
-                _pci_kept.push(pf);
+                pci_kept.push(pf);
+            }
+            let stored = if !externally_owned && !hold {
+                sd_notify_fdstore(session_name, &sess)?
+            } else {
+                false
+            };
+            if !externally_owned && !stored && !hold {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "standalone preserve would close the sole session FD and unpreserve all files on exit; pass --hold or run with LISTEN_FDS / NOTIFY_SOCKET",
+                ));
             }
             println!(
-                "\nLUO-RS: PRESERVED session='{kernel_name}' via={source} size={size_mib}MiB sha256={}",
+                "\nLUO-RS: PRESERVED session='{kernel_name}' via={source} fdstore={stored} hold={hold} size={size_mib}MiB sha256={}",
                 hex(&digest)
             );
             let _ = io::stdout().flush();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            if hold {
+                hold_forever(sess, mfd, pci_kept);
+            }
+            std::thread::sleep(Duration::from_millis(50));
             Ok(())
         }
         "retrieve" => {
-            let (sess, source) = acquire_session(session_name, true)?;
+            if args.len() > 5 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
+            }
+            let pci_count = parse_pci_count(args.get(4))?;
+            let (sess, source, _) = acquire_session(session_name, true)?;
             let kernel_name = sess.name()?;
-            let pci_count: usize = args
-                .get(4)
-                .map(|s| {
-                    if s == "pci" {
-                        1
-                    } else {
-                        s.parse::<usize>().unwrap_or(0)
-                    }
-                })
-                .unwrap_or(0);
             for idx in 0..pci_count {
                 let token = TOKEN_PCI_DEV + idx as u64;
                 let pci_fd = sess.retrieve_fd(token)?;
@@ -171,24 +220,25 @@ fn run() -> io::Result<()> {
                 drop(pci_fd);
             }
             let owned = sess.retrieve_fd(TOKEN_WARM_MEMFD)?;
+            // SAFETY: `owned` transfers unique FD ownership directly into `File`.
             let mut mfd = unsafe { File::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(owned)) };
             let digest = verify_memfd(&mut mfd, total_bytes)?;
             drop(mfd);
             sess.finish()?;
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(30));
             println!(
                 "\nLUO-RS: VERIFIED+FINISHED session='{kernel_name}' via={source} size={size_mib}MiB sha256={}",
                 hex(&digest)
             );
             let _ = io::stdout().flush();
             // Let serial UART flush before process exit triggers CONFIG_DEBUG_STACK_USAGE printk.
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
             Ok(())
         }
         "rearm" => {
-            let (sess, source) = acquire_session(session_name, true)?;
+            let (hold, pci_paths) = split_hold_flag(&args[4..]);
+            let (sess, source, _) = acquire_session(session_name, true)?;
             let kernel_name = sess.name()?;
-            let pci_paths: Vec<&str> = args.iter().skip(4).map(String::as_str).collect();
             for idx in 0..pci_paths.len() {
                 let token = TOKEN_PCI_DEV + idx as u64;
                 let pci_fd = sess.retrieve_fd(token)?;
@@ -199,6 +249,7 @@ fn run() -> io::Result<()> {
                 drop(pci_fd);
             }
             let owned = sess.retrieve_fd(TOKEN_WARM_MEMFD)?;
+            // SAFETY: `owned` transfers unique FD ownership directly into `File`.
             let mut mfd = unsafe { File::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(owned)) };
             let digest = verify_memfd(&mut mfd, total_bytes)?;
             sess.finish()?;
@@ -206,9 +257,9 @@ fn run() -> io::Result<()> {
 
             // Incoming session is finished & closed; create a fresh OUTGOING session
             // (kernel/liveupdate/luo_session.c forbids PRESERVE_FD on incoming sessions)
-            // and re-preserve the EXACT same warm memfd + PCI devices for the next kexec!
+            // and re-preserve the exact same warm memfd + PCI devices for the next kexec.
             let out_sess = {
-                let luo = LiveUpdate::open()
+                let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))
                     .map_err(|e| io::Error::new(e.kind(), format!("open /dev/liveupdate: {e}")))?;
                 luo.create_session(&kernel_name).map_err(|e| {
                     io::Error::new(e.kind(), format!("create_session({kernel_name}): {e}"))
@@ -217,7 +268,7 @@ fn run() -> io::Result<()> {
             out_sess
                 .preserve_fd(&mfd, TOKEN_WARM_MEMFD)
                 .map_err(|e| io::Error::new(e.kind(), format!("re-preserve memfd: {e}")))?;
-            let mut _pci_kept: Vec<File> = Vec::new();
+            let mut pci_kept: Vec<File> = Vec::new();
             for (idx, pci_path) in pci_paths.iter().enumerate() {
                 let token = TOKEN_PCI_DEV + idx as u64;
                 let pf = OpenOptions::new().read(true).write(true).open(pci_path)?;
@@ -225,16 +276,25 @@ fn run() -> io::Result<()> {
                     io::Error::new(e.kind(), format!("re-preserve {pci_path}: {e}"))
                 })?;
                 println!("LUO-RS: re-preserved PCI device {pci_path} (token=0x{token:x})");
-                _pci_kept.push(pf);
+                pci_kept.push(pf);
             }
             let stored = sd_notify_fdstore(session_name, &out_sess)?;
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            if !stored && !hold {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "rearm requires NOTIFY_SOCKET (FDSTORE=1) or --hold; refusing to drop newly created outgoing session",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(30));
             println!(
-                "\nLUO-RS: REARMED session='{kernel_name}' via={source} fdstore={stored} size={size_mib}MiB sha256={}",
+                "\nLUO-RS: REARMED session='{kernel_name}' via={source} fdstore={stored} hold={hold} size={size_mib}MiB sha256={}",
                 hex(&digest)
             );
             let _ = io::stdout().flush();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            if hold {
+                hold_forever(out_sess, mfd, pci_kept);
+            }
+            std::thread::sleep(Duration::from_millis(50));
             Ok(())
         }
         "systemd-daemon" => {
@@ -247,6 +307,7 @@ fn run() -> io::Result<()> {
             let kernel_name = sess.name()?;
             match sess.retrieve_fd(TOKEN_WARM_MEMFD) {
                 Ok(owned) => {
+                    // SAFETY: `owned` transfers unique FD ownership directly into `File`.
                     let mut mfd =
                         unsafe { File::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(owned)) };
                     let digest = verify_memfd(&mut mfd, total_bytes)?;
@@ -256,40 +317,57 @@ fn run() -> io::Result<()> {
                     );
                     sess.finish()?;
                     drop(sess);
-                    let _ = sd_notify_fdstore_remove(session_name);
+
+                    let removed = sd_notify_fdstore_remove(session_name)?;
+                    if !removed {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "NOTIFY_SOCKET unset under systemd-daemon (ensure Type=notify and NotifyAccess=main)",
+                        ));
+                    }
 
                     // Create a fresh outgoing session for the next Live Update cycle,
                     // then release exclusive /dev/liveupdate immediately before sleeping.
                     let out_sess = {
-                        let luo = LiveUpdate::open()?;
+                        let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))?;
                         luo.create_session(&kernel_name)?
                     };
                     out_sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
                     let stored = sd_notify_fdstore(session_name, &out_sess)?;
+                    if !stored {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "NOTIFY_SOCKET unavailable while pushing fresh outgoing session to FDSTORE",
+                        ));
+                    }
+                    let _ = sd_notify_ready()?;
                     println!(
                         "LUO-RS: re-armed fresh outgoing session='{kernel_name}' fdstore={stored}"
                     );
-                    loop {
-                        std::thread::sleep(std::time::Duration::from_secs(3600));
-                    }
+                    hold_forever(out_sess, mfd, Vec::new());
                 }
-                Err(_) => {
+                Err(e) if matches!(e.raw_os_error(), Some(EINVAL) | Some(ENOENT)) => {
+                    // Expected cold start: EINVAL (outgoing session does not accept RETRIEVE_FD)
+                    // or ENOENT (token not yet preserved). All other errors propagate loudly!
                     let mut mfd = create_memfd("luo-rs-warmcache")?;
                     let digest = populate_memfd(&mut mfd, total_bytes)?;
                     sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
+                    let _ = sd_notify_ready()?;
                     println!(
                         "LUO-RS: COLD POPULATE+ARM session='{kernel_name}' size={size_mib}MiB sha256={}",
                         hex(&digest)
                     );
-                    loop {
-                        std::thread::sleep(std::time::Duration::from_secs(3600));
-                    }
+                    hold_forever(sess, mfd, Vec::new());
                 }
+                Err(e) => Err(io::Error::new(
+                    e.kind(),
+                    format!("retrieve_fd(0x{TOKEN_WARM_MEMFD:x}) failed unexpectedly: {e}"),
+                )),
             }
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("unknown subcommand '{cmd}'"),
+            format!("unknown subcommand '{cmd}'\n{USAGE}"),
         )),
     }
 }
@@ -307,6 +385,24 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_pci_count_rejects_malformed_arguments() {
+        assert_eq!(parse_pci_count(None).unwrap(), 0);
+        assert_eq!(parse_pci_count(Some(&"pci".to_string())).unwrap(), 1);
+        assert_eq!(parse_pci_count(Some(&"0".to_string())).unwrap(), 0);
+        assert_eq!(parse_pci_count(Some(&"3".to_string())).unwrap(), 3);
+        assert_eq!(
+            parse_pci_count(Some(&"/dev/nvidia-rs-luo-0000:01:00.0".to_string()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            parse_pci_count(Some(&"-1".to_string())).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 
     #[test]
     fn verify_memfd_catches_truncation_trailing_bytes_and_single_bitflip() {

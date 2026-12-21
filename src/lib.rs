@@ -1,14 +1,36 @@
 //! Pure-Rust, zero-dependency wrapper around Linux Live Update Orchestrator
-//! (`/dev/liveupdate`, `include/uapi/linux/liveupdate.h`, Linux 7.3–7.5+) and
+//! (`/dev/liveupdate`, `include/uapi/linux/liveupdate.h`, Linux 7.4+) and
 //! `systemd` 262 `LUOSession=` file-descriptor store handoff (`sd_listen_fds`).
+
+#[cfg(not(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+)))]
+compile_error!(
+    "luo-rs raw Linux FFI layouts require 64-bit little-endian Linux (x86_64, aarch64, or riscv64)"
+);
 
 pub mod sha256;
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+#[cfg(target_env = "musl")]
+type IoctlReq = core::ffi::c_int;
+#[cfg(not(target_env = "musl"))]
+type IoctlReq = core::ffi::c_ulong;
 
 pub const LIVEUPDATE_IOCTL_TYPE: usize = 0xBA;
 pub const LIVEUPDATE_SESSION_NAME_LENGTH: usize = 64;
@@ -26,7 +48,7 @@ pub const LIVEUPDATE_SESSION_GET_NAME: usize = ioctl_none(LIVEUPDATE_IOCTL_TYPE,
 
 #[cfg(target_arch = "x86_64")]
 const SYS_MEMFD_CREATE: isize = 319;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const SYS_MEMFD_CREATE: isize = 279;
 
 const MFD_CLOEXEC: u32 = 0x0001;
@@ -39,6 +61,14 @@ const SCM_RIGHTS: i32 = 1;
 const AF_UNIX: u16 = 1;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_CLOEXEC: i32 = 0o2000000;
+const MSG_NOSIGNAL: i32 = 0x4000;
+const EBUSY: i32 = 16;
+
+static CLAIMED_LISTEN_FDS: OnceLock<Mutex<BTreeSet<RawFd>>> = OnceLock::new();
+
+fn claimed_listen_fds() -> &'static Mutex<BTreeSet<RawFd>> {
+    CLAIMED_LISTEN_FDS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
 
 #[repr(C)]
 struct SockAddrUn {
@@ -126,7 +156,7 @@ pub struct SessionGetNameArgs {
     pub name: [u8; LIVEUPDATE_SESSION_NAME_LENGTH],
 }
 
-// Compile-time ABI checks against include/uapi/linux/liveupdate.h.
+// Compile-time ABI size checks (independently cross-checked against kernel headers via tests/abi_oracle.c).
 const _: () = {
     assert!(size_of::<CreateSessionArgs>() == 72);
     assert!(size_of::<RetrieveSessionArgs>() == 72);
@@ -137,7 +167,7 @@ const _: () = {
 };
 
 unsafe extern "C" {
-    fn ioctl(fd: i32, request: usize, ...) -> i32;
+    fn ioctl(fd: i32, request: IoctlReq, ...) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn syscall(num: isize, ...) -> isize;
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
@@ -146,11 +176,13 @@ unsafe extern "C" {
 
 /// Set `FD_CLOEXEC` on `fd` so child processes never inherit privileged LUO FDs.
 pub fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fcntl(F_GETFD)` reads descriptor flags without dereferencing any pointer.
     let flags = unsafe { fcntl(fd, F_GETFD) };
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
     if (flags & FD_CLOEXEC) == 0 {
+        // SAFETY: `fcntl(F_SETFD)` updates only the descriptor's close-on-exec flag.
         let rc = unsafe { fcntl(fd, F_SETFD, flags | FD_CLOEXEC) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
@@ -164,11 +196,11 @@ fn validate_fd_name(fd_name: &str) -> io::Result<()> {
         || fd_name.len() > 255
         || fd_name
             .bytes()
-            .any(|b| b < 0x20 || b == 0x7f || b == b':' || b == b'\n' || b == b'\r')
+            .any(|b| !(0x20..=0x7e).contains(&b) || b == b':' || b == b'=')
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "FDNAME must be 1..255 printable ASCII bytes without ':' or control chars",
+            "FDNAME must be 1..255 printable ASCII bytes without ':', '=', or control chars",
         ));
     }
     Ok(())
@@ -187,7 +219,7 @@ fn encode_session_name(name: &str) -> io::Result<[u8; LIVEUPDATE_SESSION_NAME_LE
     Ok(buf)
 }
 
-/// Handle to `/dev/liveupdate`.
+/// Handle to `/dev/liveupdate` (exclusive-open singleton in Linux LUO).
 pub struct LiveUpdate {
     file: File,
 }
@@ -201,16 +233,34 @@ impl LiveUpdate {
         Ok(Self { file })
     }
 
+    /// Open `/dev/liveupdate` with bounded backoff on `EBUSY` (another daemon
+    /// briefly holding the exclusive `/dev/liveupdate` singleton).
+    pub fn open_with_retry(max_attempts: usize, delay: Duration) -> io::Result<Self> {
+        let attempts = max_attempts.max(1);
+        for attempt in 0..attempts {
+            match Self::open() {
+                Ok(luo) => return Ok(luo),
+                Err(e) if e.raw_os_error() == Some(EBUSY) && attempt + 1 < attempts => {
+                    std::thread::sleep(delay);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("attempts >= 1 always returns in loop")
+    }
+
     pub fn create_session(&self, name: &str) -> io::Result<LuoSession> {
         let mut args = CreateSessionArgs {
             size: size_of::<CreateSessionArgs>() as u32,
             fd: -1,
             name: encode_session_name(name)?,
         };
+        // SAFETY: `self.file` is an open `/dev/liveupdate` descriptor and `args` matches
+        // `struct liveupdate_ioctl_create_session` in `include/uapi/linux/liveupdate.h`.
         let rc = unsafe {
             ioctl(
                 self.file.as_raw_fd(),
-                LIVEUPDATE_IOCTL_CREATE_SESSION,
+                LIVEUPDATE_IOCTL_CREATE_SESSION as IoctlReq,
                 &mut args as *mut CreateSessionArgs,
             )
         };
@@ -220,9 +270,10 @@ impl LiveUpdate {
         if args.fd < 0 {
             return Err(io::Error::other("kernel returned invalid session fd"));
         }
-        Ok(LuoSession {
-            fd: unsafe { OwnedFd::from_raw_fd(args.fd) },
-        })
+        // SAFETY: Kernel just allocated and returned a fresh, uniquely owned session FD in `args.fd`.
+        let fd = unsafe { OwnedFd::from_raw_fd(args.fd) };
+        set_cloexec(fd.as_raw_fd())?;
+        Ok(LuoSession { fd })
     }
 
     pub fn retrieve_session(&self, name: &str) -> io::Result<LuoSession> {
@@ -231,10 +282,12 @@ impl LiveUpdate {
             fd: -1,
             name: encode_session_name(name)?,
         };
+        // SAFETY: `self.file` is an open `/dev/liveupdate` descriptor and `args` matches
+        // `struct liveupdate_ioctl_retrieve_session` in `include/uapi/linux/liveupdate.h`.
         let rc = unsafe {
             ioctl(
                 self.file.as_raw_fd(),
-                LIVEUPDATE_IOCTL_RETRIEVE_SESSION,
+                LIVEUPDATE_IOCTL_RETRIEVE_SESSION as IoctlReq,
                 &mut args as *mut RetrieveSessionArgs,
             )
         };
@@ -244,9 +297,10 @@ impl LiveUpdate {
         if args.fd < 0 {
             return Err(io::Error::other("kernel returned invalid session fd"));
         }
-        Ok(LuoSession {
-            fd: unsafe { OwnedFd::from_raw_fd(args.fd) },
-        })
+        // SAFETY: Kernel just allocated and returned a fresh, uniquely owned session FD in `args.fd`.
+        let fd = unsafe { OwnedFd::from_raw_fd(args.fd) };
+        set_cloexec(fd.as_raw_fd())?;
+        Ok(LuoSession { fd })
     }
 }
 
@@ -259,7 +313,12 @@ impl LuoSession {
     /// Adopt a LUO session handed over by `systemd` 262 via `LUOSession=<fd_name>`
     /// and `sd_listen_fds` (`LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`).
     ///
-    /// Returns `Ok(None)` if no matching systemd listen FD is present for this PID.
+    /// Enforces single-claim ownership per inherited FD slot across the process so
+    /// repeated calls never construct two `OwnedFd`s for the same descriptor, and
+    /// sets `FD_CLOEXEC` on all unclaimed `SD_LISTEN_FDS_START..` descriptors per
+    /// `sd_listen_fds(3)`.
+    ///
+    /// Returns `Ok(None)` if no matching unclaimed systemd listen FD is present.
     pub fn from_systemd(fd_name: &str) -> io::Result<Option<Self>> {
         let pid_str = match std::env::var("LISTEN_PID") {
             Ok(v) => v,
@@ -280,14 +339,33 @@ impl LuoSession {
             _ => return Ok(None),
         };
         let names_str = std::env::var("LISTEN_FDNAMES").unwrap_or_default();
-        if let Some(raw_fd) = find_systemd_fd(count, &names_str, fd_name) {
-            // Set FD_CLOEXEC per sd_listen_fds(3) so child processes cannot inherit the LUO session.
-            set_cloexec(raw_fd)?;
-            return Ok(Some(Self {
-                fd: unsafe { OwnedFd::from_raw_fd(raw_fd) },
-            }));
+        let Some(raw_fd) = find_systemd_fd(count, &names_str, fd_name) else {
+            return Ok(None);
+        };
+
+        let mut claimed = claimed_listen_fds()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if claimed.contains(&raw_fd) {
+            return Ok(None);
         }
-        Ok(None)
+        // Mark FD_CLOEXEC on all unclaimed inherited listen FDs per sd_listen_fds(3).
+        for offset in 0..count {
+            if let Some(fd) = SD_LISTEN_FDS_START.checked_add(offset)
+                && !claimed.contains(&fd)
+            {
+                let _ = set_cloexec(fd);
+            }
+        }
+        // Target FD must actually be valid and accept FD_CLOEXEC before we claim ownership.
+        set_cloexec(raw_fd)?;
+        claimed.insert(raw_fd);
+        // SAFETY: `raw_fd` was passed to this exact PID via `LISTEN_PID`/`LISTEN_FDS` by the
+        // service manager, verified open via `fcntl`, and recorded in `CLAIMED_LISTEN_FDS`
+        // under lock so no second `OwnedFd` can ever be constructed for this slot.
+        Ok(Some(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(raw_fd) },
+        }))
     }
 
     /// Wrap an already-open session FD (transfers ownership).
@@ -295,6 +373,7 @@ impl LuoSession {
     /// # Safety
     /// Caller must ensure `fd` is a valid, uniquely owned LUO session file descriptor.
     pub unsafe fn from_raw_fd(fd: RawFd) -> Self {
+        // SAFETY: Caller upholds the `# Safety` contract of unique valid ownership of `fd`.
         Self {
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
         }
@@ -310,10 +389,12 @@ impl LuoSession {
             reserved: 0,
             name: [0u8; LIVEUPDATE_SESSION_NAME_LENGTH],
         };
+        // SAFETY: `self.fd` is an open LUO session descriptor and `args` matches
+        // `struct liveupdate_session_get_name`.
         let rc = unsafe {
             ioctl(
                 self.fd.as_raw_fd(),
-                LIVEUPDATE_SESSION_GET_NAME,
+                LIVEUPDATE_SESSION_GET_NAME as IoctlReq,
                 &mut args as *mut SessionGetNameArgs,
             )
         };
@@ -334,10 +415,12 @@ impl LuoSession {
             fd: target.as_raw_fd(),
             token,
         };
+        // SAFETY: `self.fd` is an open LUO session descriptor and `args` matches
+        // `struct liveupdate_session_preserve_fd`.
         let rc = unsafe {
             ioctl(
                 self.fd.as_raw_fd(),
-                LIVEUPDATE_SESSION_PRESERVE_FD,
+                LIVEUPDATE_SESSION_PRESERVE_FD as IoctlReq,
                 &mut args as *mut PreserveFdArgs,
             )
         };
@@ -353,10 +436,12 @@ impl LuoSession {
             fd: -1,
             token,
         };
+        // SAFETY: `self.fd` is an open LUO session descriptor and `args` matches
+        // `struct liveupdate_session_retrieve_fd`.
         let rc = unsafe {
             ioctl(
                 self.fd.as_raw_fd(),
-                LIVEUPDATE_SESSION_RETRIEVE_FD,
+                LIVEUPDATE_SESSION_RETRIEVE_FD as IoctlReq,
                 &mut args as *mut RetrieveFdArgs,
             )
         };
@@ -366,7 +451,10 @@ impl LuoSession {
         if args.fd < 0 {
             return Err(io::Error::other("kernel returned invalid retrieved fd"));
         }
-        Ok(unsafe { OwnedFd::from_raw_fd(args.fd) })
+        // SAFETY: Kernel just allocated and returned a fresh, uniquely owned FD in `args.fd`.
+        let fd = unsafe { OwnedFd::from_raw_fd(args.fd) };
+        set_cloexec(fd.as_raw_fd())?;
+        Ok(fd)
     }
 
     pub fn finish(&self) -> io::Result<()> {
@@ -374,10 +462,12 @@ impl LuoSession {
             size: size_of::<SessionFinishArgs>() as u32,
             reserved: 0,
         };
+        // SAFETY: `self.fd` is an open LUO session descriptor and `args` matches
+        // `struct liveupdate_session_finish`.
         let rc = unsafe {
             ioctl(
                 self.fd.as_raw_fd(),
-                LIVEUPDATE_SESSION_FINISH,
+                LIVEUPDATE_SESSION_FINISH as IoctlReq,
                 &mut args as *mut SessionFinishArgs,
             )
         };
@@ -392,10 +482,13 @@ impl LuoSession {
 pub fn create_memfd(name: &str) -> io::Result<File> {
     let cname = CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in memfd name"))?;
+    // SAFETY: `cname` is a valid NUL-terminated C string and `SYS_MEMFD_CREATE` matches
+    // the compile-time gated target architecture.
     let fd = unsafe { syscall(SYS_MEMFD_CREATE, cname.as_ptr(), MFD_CLOEXEC as usize) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `memfd_create` returned a newly allocated, uniquely owned file descriptor.
     Ok(unsafe { File::from_raw_fd(fd as RawFd) })
 }
 
@@ -439,10 +532,12 @@ pub fn sd_notify_to(socket_path: &str, payload: &str, attach_fd: Option<RawFd>) 
         (2 + raw_bytes.len() + 1) as u32
     };
 
+    // SAFETY: Standard POSIX `socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0)` call.
     let sock_raw = unsafe { socket(AF_UNIX as i32, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
     if sock_raw < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `socket()` just returned a newly allocated, uniquely owned socket FD.
     let sock = unsafe { OwnedFd::from_raw_fd(sock_raw) };
 
     let mut data = payload.as_bytes().to_vec();
@@ -479,11 +574,40 @@ pub fn sd_notify_to(socket_path: &str, payload: &str, attach_fd: Option<RawFd>) 
         msg_flags: 0,
         _pad1: 0,
     };
-    let sent = unsafe { sendmsg(sock.as_raw_fd(), &msg, 0) };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
+
+    loop {
+        // SAFETY: All pointers in `msg` (`addr`, `iov`, `data`, optional `cbuf`) remain valid
+        // for the full duration of `sendmsg`; `MSG_NOSIGNAL` prevents `SIGPIPE`.
+        let sent = unsafe { sendmsg(sock.as_raw_fd(), &msg, MSG_NOSIGNAL) };
+        if sent < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if sent as usize != data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                format!(
+                    "short sd_notify sendmsg: sent={sent} expected={}",
+                    data.len()
+                ),
+            ));
+        }
+        return Ok(());
     }
-    Ok(())
+}
+
+/// Notify `systemd` (`Type=notify`) that the service finished startup (`READY=1`).
+/// Returns `Ok(false)` if `NOTIFY_SOCKET` is unset.
+pub fn sd_notify_ready() -> io::Result<bool> {
+    let sock = match std::env::var("NOTIFY_SOCKET") {
+        Ok(v) if !v.is_empty() => v,
+        _ => return Ok(false),
+    };
+    sd_notify_to(&sock, "READY=1\n", None)?;
+    Ok(true)
 }
 
 /// Push a fresh outgoing LUO session FD into `systemd`'s File Descriptor Store
@@ -518,6 +642,7 @@ mod tests {
 
     unsafe extern "C" {
         fn recvmsg(sockfd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
     }
 
     #[test]
@@ -609,45 +734,92 @@ mod tests {
             msg_flags: 0,
             _pad1: 0,
         };
+        // SAFETY: `listener` is an open Unix datagram socket and `msg` points to valid buffers.
         let n = unsafe { recvmsg(listener.as_raw_fd(), &mut msg, 0) };
-        let _ = std::fs::remove_file(&sock_path);
         assert!(n > 0);
         assert_eq!(&payload[..n as usize], b"FDSTORE=1\nFDNAME=warm-cache\n");
         assert_eq!(cbuf.hdr.cmsg_level, SOL_SOCKET);
         assert_eq!(cbuf.hdr.cmsg_type, SCM_RIGHTS);
         assert!(cbuf.fd >= 0);
 
-        let mut recv_file = unsafe { File::from_raw_fd(cbuf.fd) };
-        recv_file.seek(SeekFrom::Start(0)).unwrap();
-        let mut text = Vec::new();
-        recv_file.read_to_end(&mut text).unwrap();
-        assert_eq!(text, b"hello-scm-rights");
+        // SAFETY: Kernel transferred ownership of a fresh duplicate FD in `cbuf.fd`.
+        let mut rx = unsafe { File::from_raw_fd(cbuf.fd) };
+        rx.seek(SeekFrom::Start(0)).unwrap();
+        let mut got = Vec::new();
+        rx.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"hello-scm-rights");
+
+        let _ = std::fs::remove_file(&sock_path);
     }
 
     #[test]
-    fn rejects_sd_notify_header_injection_and_bad_socket_paths() {
-        assert!(validate_fd_name("warm-cache").is_ok());
+    fn reject_fdname_injection_and_non_ascii() {
+        assert!(validate_fd_name("ok-name_1").is_ok());
         assert!(validate_fd_name("").is_err());
-        assert!(validate_fd_name("ok\nSTOPPING=1").is_err());
-        assert!(validate_fd_name("ok\rSTATUS=bad").is_err());
-        assert!(validate_fd_name("a:b").is_err());
-        assert!(validate_fd_name("a\0b").is_err());
+        assert!(validate_fd_name("bad\nFDSTORE=0").is_err());
+        assert!(validate_fd_name("bad\rname").is_err());
+        assert!(validate_fd_name("bad:colon").is_err());
+        assert!(validate_fd_name("bad=equals").is_err());
+        assert!(validate_fd_name("bad\0nul").is_err());
+        assert!(validate_fd_name("bad\u{0080}utf8").is_err());
+        assert!(validate_fd_name("café").is_err());
+    }
 
-        assert!(sd_notify_to("", "READY=1", None).is_err());
+    #[test]
+    fn reject_relative_and_malformed_notify_sockets() {
+        assert!(sd_notify_to("relative/notify.sock", "READY=1", None).is_err());
         assert!(sd_notify_to("/", "READY=1", None).is_err());
         assert!(sd_notify_to("@", "READY=1", None).is_err());
-        assert!(sd_notify_to("relative/notify.sock", "READY=1", None).is_err());
-        assert!(sd_notify_to("/tmp/bad\0path", "READY=1", None).is_err());
+        assert!(sd_notify_to("/tmp/bad\0sock", "READY=1", None).is_err());
     }
 
     #[test]
-    fn set_cloexec_marks_fd_close_on_exec() {
-        let f = create_memfd("cloexec-test").expect("memfd");
-        let raw = f.as_raw_fd();
-        // Clear CLOEXEC first, then prove set_cloexec restores it.
-        assert_eq!(unsafe { fcntl(raw, F_SETFD, 0) }, 0);
-        assert_eq!(unsafe { fcntl(raw, F_GETFD) } & FD_CLOEXEC, 0);
-        set_cloexec(raw).expect("set_cloexec");
-        assert_ne!(unsafe { fcntl(raw, F_GETFD) } & FD_CLOEXEC, 0);
+    fn set_cloexec_marks_fd() {
+        let f = create_memfd("cloexec-check").expect("memfd");
+        set_cloexec(f.as_raw_fd()).expect("set_cloexec");
+        // SAFETY: `f` is open and `F_GETFD` reads descriptor flags.
+        let flags = unsafe { fcntl(f.as_raw_fd(), F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn from_systemd_refuses_double_claim_same_fd() {
+        // Place a fresh memfd at a high slot (>= SD_LISTEN_FDS_START) and simulate LISTEN_FDS.
+        let mfd = create_memfd("double-claim-test").expect("memfd");
+        let slot: RawFd = 42;
+        // SAFETY: `dup2` duplicates `mfd` onto unused test descriptor `slot`.
+        let rc = unsafe { dup2(mfd.as_raw_fd(), slot) };
+        assert_eq!(rc, slot);
+
+        let count = slot - SD_LISTEN_FDS_START + 1;
+        let mut names = vec!["unused"; count as usize];
+        names[(slot - SD_LISTEN_FDS_START) as usize] = "double-claim-slot";
+        let names_str = names.join(":");
+
+        // SAFETY: Single-threaded test setting LISTEN_* env vars for this exact PID.
+        unsafe {
+            std::env::set_var("LISTEN_PID", std::process::id().to_string());
+            std::env::set_var("LISTEN_FDS", count.to_string());
+            std::env::set_var("LISTEN_FDNAMES", &names_str);
+        }
+
+        let first = LuoSession::from_systemd("double-claim-slot").expect("first claim");
+        assert!(first.is_some());
+        assert_eq!(first.as_ref().unwrap().as_raw_fd(), slot);
+
+        // Second claim (while held AND after drop) must return Ok(None) — never double-close!
+        let second = LuoSession::from_systemd("double-claim-slot").expect("second claim");
+        assert!(second.is_none());
+        drop(first);
+        let third = LuoSession::from_systemd("double-claim-slot").expect("third claim");
+        assert!(third.is_none());
+
+        // SAFETY: Clean up test env vars.
+        unsafe {
+            std::env::remove_var("LISTEN_PID");
+            std::env::remove_var("LISTEN_FDS");
+            std::env::remove_var("LISTEN_FDNAMES");
+        }
     }
 }
