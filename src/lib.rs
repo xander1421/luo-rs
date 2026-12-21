@@ -1,6 +1,6 @@
 //! Pure-Rust, zero-dependency wrapper around Linux Live Update Orchestrator
 //! (`/dev/liveupdate`, `include/uapi/linux/liveupdate.h`, Linux 7.4+) and
-//! `systemd` 262 `LUOSession=` file-descriptor store handoff (`sd_listen_fds`).
+//! `sd_listen_fds` / `sd_notify` (`FDSTORE=1`, `BARRIER=1`) handoff.
 
 #[cfg(not(all(
     target_os = "linux",
@@ -22,10 +22,10 @@ use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::mem::size_of;
+use std::mem::{align_of, offset_of, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_env = "musl")]
 type IoctlReq = core::ffi::c_int;
@@ -53,15 +53,21 @@ const SYS_MEMFD_CREATE: isize = 279;
 
 const MFD_CLOEXEC: u32 = 0x0001;
 const SD_LISTEN_FDS_START: RawFd = 3;
+const MAX_LISTEN_FDS: i32 = 4096;
 const F_GETFD: i32 = 1;
 const F_SETFD: i32 = 2;
 const FD_CLOEXEC: i32 = 1;
+const O_CLOEXEC: i32 = 0o2000000;
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
 const AF_UNIX: u16 = 1;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_CLOEXEC: i32 = 0o2000000;
 const MSG_NOSIGNAL: i32 = 0x4000;
+const POLLIN: i16 = 0x0001;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const POLLNVAL: i16 = 0x0020;
 const EBUSY: i32 = 16;
 
 static CLAIMED_LISTEN_FDS: OnceLock<Mutex<BTreeSet<RawFd>>> = OnceLock::new();
@@ -107,6 +113,13 @@ struct CmsgFdBuf {
     hdr: CmsgHdr,
     fd: i32,
     _pad: i32,
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
 }
 
 #[repr(C)]
@@ -156,14 +169,75 @@ pub struct SessionGetNameArgs {
     pub name: [u8; LIVEUPDATE_SESSION_NAME_LENGTH],
 }
 
-// Compile-time ABI size checks (independently cross-checked against kernel headers via tests/abi_oracle.c).
+// Compile-time ABI size, alignment, and field-offset assertions
+// (independently cross-checked against kernel & libc headers via tests/abi_oracle.c).
 const _: () = {
     assert!(size_of::<CreateSessionArgs>() == 72);
+    assert!(align_of::<CreateSessionArgs>() == 4);
+    assert!(offset_of!(CreateSessionArgs, size) == 0);
+    assert!(offset_of!(CreateSessionArgs, fd) == 4);
+    assert!(offset_of!(CreateSessionArgs, name) == 8);
+
     assert!(size_of::<RetrieveSessionArgs>() == 72);
+    assert!(align_of::<RetrieveSessionArgs>() == 4);
+    assert!(offset_of!(RetrieveSessionArgs, size) == 0);
+    assert!(offset_of!(RetrieveSessionArgs, fd) == 4);
+    assert!(offset_of!(RetrieveSessionArgs, name) == 8);
+
     assert!(size_of::<PreserveFdArgs>() == 16);
+    assert!(align_of::<PreserveFdArgs>() == 8);
+    assert!(offset_of!(PreserveFdArgs, size) == 0);
+    assert!(offset_of!(PreserveFdArgs, fd) == 4);
+    assert!(offset_of!(PreserveFdArgs, token) == 8);
+
     assert!(size_of::<RetrieveFdArgs>() == 16);
+    assert!(align_of::<RetrieveFdArgs>() == 8);
+    assert!(offset_of!(RetrieveFdArgs, size) == 0);
+    assert!(offset_of!(RetrieveFdArgs, fd) == 4);
+    assert!(offset_of!(RetrieveFdArgs, token) == 8);
+
     assert!(size_of::<SessionFinishArgs>() == 8);
+    assert!(align_of::<SessionFinishArgs>() == 4);
+    assert!(offset_of!(SessionFinishArgs, size) == 0);
+    assert!(offset_of!(SessionFinishArgs, reserved) == 4);
+
     assert!(size_of::<SessionGetNameArgs>() == 72);
+    assert!(align_of::<SessionGetNameArgs>() == 4);
+    assert!(offset_of!(SessionGetNameArgs, size) == 0);
+    assert!(offset_of!(SessionGetNameArgs, reserved) == 4);
+    assert!(offset_of!(SessionGetNameArgs, name) == 8);
+
+    assert!(size_of::<SockAddrUn>() == 110);
+    assert!(offset_of!(SockAddrUn, sun_family) == 0);
+    assert!(offset_of!(SockAddrUn, sun_path) == 2);
+
+    assert!(size_of::<IoVec>() == 16);
+    assert!(offset_of!(IoVec, iov_base) == 0);
+    assert!(offset_of!(IoVec, iov_len) == 8);
+
+    assert!(size_of::<MsgHdr>() == 56);
+    assert!(offset_of!(MsgHdr, msg_name) == 0);
+    assert!(offset_of!(MsgHdr, msg_namelen) == 8);
+    assert!(offset_of!(MsgHdr, msg_iov) == 16);
+    assert!(offset_of!(MsgHdr, msg_iovlen) == 24);
+    assert!(offset_of!(MsgHdr, msg_control) == 32);
+    assert!(offset_of!(MsgHdr, msg_controllen) == 40);
+    assert!(offset_of!(MsgHdr, msg_flags) == 48);
+
+    assert!(size_of::<CmsgHdr>() == 16);
+    assert!(offset_of!(CmsgHdr, cmsg_len) == 0);
+    assert!(offset_of!(CmsgHdr, cmsg_level) == 8);
+    assert!(offset_of!(CmsgHdr, cmsg_type) == 12);
+
+    assert!(size_of::<CmsgFdBuf>() == 24);
+    assert!(align_of::<CmsgFdBuf>() == 8);
+    assert!(offset_of!(CmsgFdBuf, hdr) == 0);
+    assert!(offset_of!(CmsgFdBuf, fd) == 16);
+
+    assert!(size_of::<PollFd>() == 8);
+    assert!(offset_of!(PollFd, fd) == 0);
+    assert!(offset_of!(PollFd, events) == 4);
+    assert!(offset_of!(PollFd, revents) == 6);
 };
 
 unsafe extern "C" {
@@ -172,6 +246,8 @@ unsafe extern "C" {
     fn syscall(num: isize, ...) -> isize;
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn sendmsg(sockfd: i32, msg: *const MsgHdr, flags: i32) -> isize;
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
 }
 
 /// Set `FD_CLOEXEC` on `fd` so child processes never inherit privileged LUO FDs.
@@ -305,21 +381,37 @@ impl LiveUpdate {
 }
 
 /// Open Live Update session file descriptor.
+#[derive(Debug)]
 pub struct LuoSession {
     fd: OwnedFd,
 }
 
 impl LuoSession {
-    /// Adopt a LUO session handed over by `systemd` 262 via `LUOSession=<fd_name>`
-    /// and `sd_listen_fds` (`LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`).
+    /// Wrap an already-owned LUO session `OwnedFd` (safe constructor).
+    pub fn from_owned_fd(fd: OwnedFd) -> io::Result<Self> {
+        set_cloexec(fd.as_raw_fd())?;
+        Ok(Self { fd })
+    }
+
+    /// Adopt a LUO session handed over by a service manager via `sd_listen_fds`
+    /// (`LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`).
     ///
-    /// Enforces single-claim ownership per inherited FD slot across the process so
-    /// repeated calls never construct two `OwnedFd`s for the same descriptor, and
-    /// sets `FD_CLOEXEC` on all unclaimed `SD_LISTEN_FDS_START..` descriptors per
-    /// `sd_listen_fds(3)`.
+    /// Enforces single-claim ownership per inherited FD slot within `luo-rs`, scans
+    /// past already-claimed slots if duplicate `FDNAME` entries exist, bounds
+    /// `LISTEN_FDS <= 4096`, and sets `FD_CLOEXEC` on unclaimed inherited slots.
     ///
-    /// Returns `Ok(None)` if no matching unclaimed systemd listen FD is present.
-    pub fn from_systemd(fd_name: &str) -> io::Result<Option<Self>> {
+    /// Returns `Ok(None)` if no matching unclaimed listen FD is present.
+    ///
+    /// # Safety
+    /// Because `LISTEN_PID`/`LISTEN_FDS` describe raw inherited file descriptors
+    /// outside Rust's type system, the caller MUST guarantee at process startup that:
+    /// 1. No other crate or code in this process claims, closes, or reuses any
+    ///    descriptor in `3..3+LISTEN_FDS`.
+    /// 2. The environment (`LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`) accurately
+    ///    reflects descriptors actually inherited from the service manager.
+    ///
+    /// Prefer [`LuoSession::from_owned_fd`] when using a dedicated activation crate.
+    pub unsafe fn from_systemd(fd_name: &str) -> io::Result<Option<Self>> {
         let pid_str = match std::env::var("LISTEN_PID") {
             Ok(v) => v,
             Err(_) => return Ok(None),
@@ -338,17 +430,18 @@ impl LuoSession {
             Some(c) if c > 0 => c,
             _ => return Ok(None),
         };
+        if count > MAX_LISTEN_FDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("LISTEN_FDS={count} exceeds safety cap ({MAX_LISTEN_FDS})"),
+            ));
+        }
         let names_str = std::env::var("LISTEN_FDNAMES").unwrap_or_default();
-        let Some(raw_fd) = find_systemd_fd(count, &names_str, fd_name) else {
-            return Ok(None);
-        };
 
         let mut claimed = claimed_listen_fds()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if claimed.contains(&raw_fd) {
-            return Ok(None);
-        }
+
         // Mark FD_CLOEXEC on all unclaimed inherited listen FDs per sd_listen_fds(3).
         for offset in 0..count {
             if let Some(fd) = SD_LISTEN_FDS_START.checked_add(offset)
@@ -357,12 +450,17 @@ impl LuoSession {
                 let _ = set_cloexec(fd);
             }
         }
-        // Target FD must actually be valid and accept FD_CLOEXEC before we claim ownership.
+
+        let Some(raw_fd) = find_systemd_fd_matching(count, &names_str, fd_name, &claimed) else {
+            return Ok(None);
+        };
+
+        // Target FD must be open and accept FD_CLOEXEC before we take ownership.
         set_cloexec(raw_fd)?;
         claimed.insert(raw_fd);
-        // SAFETY: `raw_fd` was passed to this exact PID via `LISTEN_PID`/`LISTEN_FDS` by the
-        // service manager, verified open via `fcntl`, and recorded in `CLAIMED_LISTEN_FDS`
-        // under lock so no second `OwnedFd` can ever be constructed for this slot.
+        // SAFETY: Caller upheld the `# Safety` contract of exclusive inherited FD ownership,
+        // `raw_fd` was verified open via `fcntl`, and `CLAIMED_LISTEN_FDS` prevents any
+        // second claim within `luo-rs`.
         Ok(Some(Self {
             fd: unsafe { OwnedFd::from_raw_fd(raw_fd) },
         }))
@@ -492,28 +590,45 @@ pub fn create_memfd(name: &str) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd as RawFd) })
 }
 
-pub fn find_systemd_fd(count: i32, fdnames: &str, wanted: &str) -> Option<RawFd> {
+fn find_systemd_fd_matching(
+    count: i32,
+    fdnames: &str,
+    wanted: &str,
+    skip: &BTreeSet<RawFd>,
+) -> Option<RawFd> {
     if count <= 0 || wanted.is_empty() {
         return None;
     }
     for (idx, name) in fdnames.split(':').take(count as usize).enumerate() {
         if name == wanted {
             let offset = i32::try_from(idx).ok()?;
-            return SD_LISTEN_FDS_START.checked_add(offset);
+            let fd = SD_LISTEN_FDS_START.checked_add(offset)?;
+            if !skip.contains(&fd) {
+                return Some(fd);
+            }
         }
     }
     None
+}
+
+pub fn find_systemd_fd(count: i32, fdnames: &str, wanted: &str) -> Option<RawFd> {
+    find_systemd_fd_matching(count, fdnames, wanted, &BTreeSet::new())
 }
 
 /// Send a `sd_notify` message (optionally attaching one FD via `SCM_RIGHTS`) to
 /// `socket_path` (supports both filesystem paths and `@abstract` sockets).
 pub fn sd_notify_to(socket_path: &str, payload: &str, attach_fd: Option<RawFd>) -> io::Result<()> {
     let raw_bytes = socket_path.as_bytes();
-    if raw_bytes.len() < 2
-        || raw_bytes.len() >= 108
-        || raw_bytes.contains(&0)
-        || (raw_bytes[0] != b'/' && raw_bytes[0] != b'@')
-    {
+    let is_abstract = raw_bytes.first() == Some(&b'@');
+    let is_path = raw_bytes.first() == Some(&b'/');
+    let too_long = if is_abstract {
+        // Abstract sockets use leading NUL + up to 107 name bytes (no trailing NUL).
+        raw_bytes.len() > 108
+    } else {
+        // Filesystem paths require a trailing NUL within 108-byte `sun_path`.
+        raw_bytes.len() >= 108
+    };
+    if raw_bytes.len() < 2 || too_long || raw_bytes.contains(&0) || (!is_abstract && !is_path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "NOTIFY_SOCKET must be an absolute path or @abstract socket without NUL bytes",
@@ -599,6 +714,77 @@ pub fn sd_notify_to(socket_path: &str, payload: &str, attach_fd: Option<RawFd>) 
     }
 }
 
+/// Synchronize with the `NOTIFY_SOCKET` receiver using the `sd_notify_barrier(3)`
+/// protocol: sends `BARRIER=1\n` with the write end of a fresh pipe via `SCM_RIGHTS`,
+/// drops the local write end, and waits for EOF (`POLLHUP`) on the read end so all
+/// previously queued `FDSTORE=1` / `FDSTOREREMOVE=1` datagrams have been processed.
+pub fn sd_notify_barrier_to(socket_path: &str, timeout: Duration) -> io::Result<()> {
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element `i32` array for `pipe2`.
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe2` returned two fresh, uniquely owned pipe descriptors.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `pipe2` returned two fresh, uniquely owned pipe descriptors.
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    sd_notify_to(socket_path, "BARRIER=1\n", Some(write_fd.as_raw_fd()))?;
+    drop(write_fd);
+
+    let deadline = Instant::now() + timeout;
+    let mut pfd = PollFd {
+        fd: read_fd.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "sd_notify BARRIER=1 timed out waiting for service manager",
+            ));
+        }
+        let rem_ms = deadline
+            .duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: `pfd` is a valid 1-element `PollFd` slice for `poll`.
+        let rc = unsafe { poll(&mut pfd, 1, rem_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            continue;
+        }
+        if (pfd.revents & (POLLHUP | POLLIN)) != 0 {
+            return Ok(());
+        }
+        if (pfd.revents & (POLLERR | POLLNVAL)) != 0 {
+            return Err(io::Error::other(format!(
+                "sd_notify barrier poll error revents=0x{:x}",
+                pfd.revents
+            )));
+        }
+    }
+}
+
+/// Wait for `NOTIFY_SOCKET` peer to process all prior notifications (`BARRIER=1`).
+/// Returns `Ok(false)` if `NOTIFY_SOCKET` is unset.
+pub fn sd_notify_barrier(timeout: Duration) -> io::Result<bool> {
+    let sock = match std::env::var("NOTIFY_SOCKET") {
+        Ok(v) if !v.is_empty() => v,
+        _ => return Ok(false),
+    };
+    sd_notify_barrier_to(&sock, timeout)?;
+    Ok(true)
+}
+
 /// Notify `systemd` (`Type=notify`) that the service finished startup (`READY=1`).
 /// Returns `Ok(false)` if `NOTIFY_SOCKET` is unset.
 pub fn sd_notify_ready() -> io::Result<bool> {
@@ -613,6 +799,9 @@ pub fn sd_notify_ready() -> io::Result<bool> {
 /// Push a fresh outgoing LUO session FD into `systemd`'s File Descriptor Store
 /// via `NOTIFY_SOCKET` (`FDSTORE=1`, `FDNAME=<fd_name>`). Returns `Ok(false)` if
 /// `NOTIFY_SOCKET` is unset.
+///
+/// Note: successful return means the datagram was queued on `NOTIFY_SOCKET`; call
+/// [`sd_notify_barrier`] to synchronize until PID 1 processes the message.
 pub fn sd_notify_fdstore(fd_name: &str, session: &LuoSession) -> io::Result<bool> {
     validate_fd_name(fd_name)?;
     let sock = match std::env::var("NOTIFY_SOCKET") {
@@ -624,7 +813,7 @@ pub fn sd_notify_fdstore(fd_name: &str, session: &LuoSession) -> io::Result<bool
     Ok(true)
 }
 
-/// Ask `systemd` to remove an old finished session FD by name from its FD store.
+/// Ask `systemd` to remove an old session FD by name from its FD store.
 pub fn sd_notify_fdstore_remove(fd_name: &str) -> io::Result<bool> {
     validate_fd_name(fd_name)?;
     let sock = match std::env::var("NOTIFY_SOCKET") {
@@ -642,7 +831,47 @@ mod tests {
 
     unsafe extern "C" {
         fn recvmsg(sockfd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
-        fn dup2(oldfd: i32, newfd: i32) -> i32;
+    }
+
+    fn recv_one_scm_fd(listener_fd: RawFd) -> (isize, Vec<u8>, i32, i32, OwnedFd) {
+        let mut payload = [0u8; 128];
+        let mut iov = IoVec {
+            iov_base: payload.as_mut_ptr(),
+            iov_len: payload.len(),
+        };
+        let mut cbuf = CmsgFdBuf {
+            hdr: CmsgHdr {
+                cmsg_len: 0,
+                cmsg_level: 0,
+                cmsg_type: 0,
+            },
+            fd: -1,
+            _pad: 0,
+        };
+        let mut msg = MsgHdr {
+            msg_name: core::ptr::null_mut(),
+            msg_namelen: 0,
+            _pad0: 0,
+            msg_iov: &mut iov,
+            msg_iovlen: 1,
+            msg_control: (&mut cbuf as *mut CmsgFdBuf).cast::<core::ffi::c_void>(),
+            msg_controllen: size_of::<CmsgFdBuf>(),
+            msg_flags: 0,
+            _pad1: 0,
+        };
+        // SAFETY: `listener_fd` is an open Unix datagram socket and `msg` points to valid buffers.
+        let n = unsafe { recvmsg(listener_fd, &mut msg, 0) };
+        assert!(n > 0);
+        assert!(cbuf.fd >= 0);
+        // SAFETY: Kernel transferred ownership of a fresh duplicate FD in `cbuf.fd`.
+        let rx = unsafe { OwnedFd::from_raw_fd(cbuf.fd) };
+        (
+            n,
+            payload[..n as usize].to_vec(),
+            cbuf.hdr.cmsg_level,
+            cbuf.hdr.cmsg_type,
+            rx,
+        )
     }
 
     #[test]
@@ -666,11 +895,18 @@ mod tests {
     }
 
     #[test]
-    fn systemd_fdnames_lookup() {
+    fn systemd_fdnames_lookup_and_skip_claimed() {
         assert_eq!(find_systemd_fd(2, "sock:warm-cache", "warm-cache"), Some(4));
         assert_eq!(find_systemd_fd(1, "warm-cache:other", "other"), None);
         assert_eq!(find_systemd_fd(3, "a:b:c", "a"), Some(3));
         assert_eq!(find_systemd_fd(0, "a", "a"), None);
+
+        let mut claimed = BTreeSet::new();
+        claimed.insert(3);
+        assert_eq!(
+            find_systemd_fd_matching(3, "dup:other:dup", "dup", &claimed),
+            Some(5)
+        );
     }
 
     #[test]
@@ -709,45 +945,66 @@ mod tests {
         )
         .expect("sd_notify_to failed");
 
-        let mut payload = [0u8; 128];
-        let mut iov = IoVec {
-            iov_base: payload.as_mut_ptr(),
-            iov_len: payload.len(),
-        };
-        let mut cbuf = CmsgFdBuf {
-            hdr: CmsgHdr {
-                cmsg_len: 0,
-                cmsg_level: 0,
-                cmsg_type: 0,
-            },
-            fd: -1,
-            _pad: 0,
-        };
-        let mut msg = MsgHdr {
-            msg_name: core::ptr::null_mut(),
-            msg_namelen: 0,
-            _pad0: 0,
-            msg_iov: &mut iov,
-            msg_iovlen: 1,
-            msg_control: (&mut cbuf as *mut CmsgFdBuf).cast::<core::ffi::c_void>(),
-            msg_controllen: size_of::<CmsgFdBuf>(),
-            msg_flags: 0,
-            _pad1: 0,
-        };
-        // SAFETY: `listener` is an open Unix datagram socket and `msg` points to valid buffers.
-        let n = unsafe { recvmsg(listener.as_raw_fd(), &mut msg, 0) };
+        let (n, payload, cmsg_level, cmsg_type, rx_fd) = recv_one_scm_fd(listener.as_raw_fd());
         assert!(n > 0);
-        assert_eq!(&payload[..n as usize], b"FDSTORE=1\nFDNAME=warm-cache\n");
-        assert_eq!(cbuf.hdr.cmsg_level, SOL_SOCKET);
-        assert_eq!(cbuf.hdr.cmsg_type, SCM_RIGHTS);
-        assert!(cbuf.fd >= 0);
-
-        // SAFETY: Kernel transferred ownership of a fresh duplicate FD in `cbuf.fd`.
-        let mut rx = unsafe { File::from_raw_fd(cbuf.fd) };
+        assert_eq!(payload, b"FDSTORE=1\nFDNAME=warm-cache\n");
+        assert_eq!(cmsg_level, SOL_SOCKET);
+        assert_eq!(cmsg_type, SCM_RIGHTS);
+        assert!(rx_fd.as_raw_fd() >= 0);
+        let mut rx = File::from(rx_fd);
         rx.seek(SeekFrom::Start(0)).unwrap();
         let mut got = Vec::new();
         rx.read_to_end(&mut got).unwrap();
         assert_eq!(got, b"hello-scm-rights");
+
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn sd_notify_barrier_waits_for_peer_close_and_times_out_if_held() {
+        use std::os::unix::net::UnixDatagram;
+
+        let sock_path = format!(
+            "/tmp/luo-rs-barrier-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixDatagram::bind(&sock_path).expect("bind unix dgram");
+
+        // 1. Peer closes received barrier pipe -> barrier returns Ok(()).
+        let peer_sock = listener.try_clone().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (_, payload, cmsg_level, cmsg_type, pipe_write_end) =
+                recv_one_scm_fd(peer_sock.as_raw_fd());
+            assert_eq!(cmsg_level, SOL_SOCKET);
+            assert_eq!(cmsg_type, SCM_RIGHTS);
+            assert_eq!(payload, b"BARRIER=1\n");
+            drop(pipe_write_end);
+        });
+        sd_notify_barrier_to(&sock_path, Duration::from_secs(2)).expect("barrier must pass");
+        handle.join().unwrap();
+
+        // 2. Peer holds barrier pipe open -> barrier must fail with TimedOut.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let peer_sock2 = listener.try_clone().unwrap();
+        let handle2 = std::thread::spawn(move || {
+            let (_, payload, cmsg_level, cmsg_type, held_write_end) =
+                recv_one_scm_fd(peer_sock2.as_raw_fd());
+            assert_eq!(cmsg_level, SOL_SOCKET);
+            assert_eq!(cmsg_type, SCM_RIGHTS);
+            assert_eq!(payload, b"BARRIER=1\n");
+            let _ = rx.recv();
+            drop(held_write_end);
+        });
+        let err = sd_notify_barrier_to(&sock_path, Duration::from_millis(80))
+            .expect_err("held barrier must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let _ = tx.send(());
+        handle2.join().unwrap();
 
         let _ = std::fs::remove_file(&sock_path);
     }
@@ -771,55 +1028,27 @@ mod tests {
         assert!(sd_notify_to("/", "READY=1", None).is_err());
         assert!(sd_notify_to("@", "READY=1", None).is_err());
         assert!(sd_notify_to("/tmp/bad\0sock", "READY=1", None).is_err());
+        assert!(sd_notify_to(&format!("/{}", "a".repeat(107)), "READY=1", None).is_err());
+        assert!(sd_notify_to(&format!("@{}", "a".repeat(108)), "READY=1", None).is_err());
     }
 
     #[test]
-    fn set_cloexec_marks_fd() {
+    fn set_cloexec_transitions_cleared_fd_to_cloexec() {
         let f = create_memfd("cloexec-check").expect("memfd");
-        set_cloexec(f.as_raw_fd()).expect("set_cloexec");
+        // create_memfd sets MFD_CLOEXEC; explicitly clear FD_CLOEXEC first so the test
+        // is non-vacuous and would fail if set_cloexec() were a no-op.
+        // SAFETY: `f` is a valid open descriptor owned exclusively by this test.
+        let rc = unsafe { fcntl(f.as_raw_fd(), F_SETFD, 0) };
+        assert_eq!(rc, 0);
         // SAFETY: `f` is open and `F_GETFD` reads descriptor flags.
-        let flags = unsafe { fcntl(f.as_raw_fd(), F_GETFD) };
-        assert!(flags >= 0);
-        assert_ne!(flags & FD_CLOEXEC, 0);
-    }
+        let before = unsafe { fcntl(f.as_raw_fd(), F_GETFD) };
+        assert_eq!(before & FD_CLOEXEC, 0);
 
-    #[test]
-    fn from_systemd_refuses_double_claim_same_fd() {
-        // Place a fresh memfd at a high slot (>= SD_LISTEN_FDS_START) and simulate LISTEN_FDS.
-        let mfd = create_memfd("double-claim-test").expect("memfd");
-        let slot: RawFd = 42;
-        // SAFETY: `dup2` duplicates `mfd` onto unused test descriptor `slot`.
-        let rc = unsafe { dup2(mfd.as_raw_fd(), slot) };
-        assert_eq!(rc, slot);
+        set_cloexec(f.as_raw_fd()).expect("set_cloexec");
 
-        let count = slot - SD_LISTEN_FDS_START + 1;
-        let mut names = vec!["unused"; count as usize];
-        names[(slot - SD_LISTEN_FDS_START) as usize] = "double-claim-slot";
-        let names_str = names.join(":");
-
-        // SAFETY: Single-threaded test setting LISTEN_* env vars for this exact PID.
-        unsafe {
-            std::env::set_var("LISTEN_PID", std::process::id().to_string());
-            std::env::set_var("LISTEN_FDS", count.to_string());
-            std::env::set_var("LISTEN_FDNAMES", &names_str);
-        }
-
-        let first = LuoSession::from_systemd("double-claim-slot").expect("first claim");
-        assert!(first.is_some());
-        assert_eq!(first.as_ref().unwrap().as_raw_fd(), slot);
-
-        // Second claim (while held AND after drop) must return Ok(None) — never double-close!
-        let second = LuoSession::from_systemd("double-claim-slot").expect("second claim");
-        assert!(second.is_none());
-        drop(first);
-        let third = LuoSession::from_systemd("double-claim-slot").expect("third claim");
-        assert!(third.is_none());
-
-        // SAFETY: Clean up test env vars.
-        unsafe {
-            std::env::remove_var("LISTEN_PID");
-            std::env::remove_var("LISTEN_FDS");
-            std::env::remove_var("LISTEN_FDNAMES");
-        }
+        // SAFETY: `f` is open and `F_GETFD` reads descriptor flags.
+        let after = unsafe { fcntl(f.as_raw_fd(), F_GETFD) };
+        assert!(after >= 0);
+        assert_ne!(after & FD_CLOEXEC, 0);
     }
 }

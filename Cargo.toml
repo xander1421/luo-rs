@@ -2,8 +2,9 @@
 name = "luo-rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Zero-dependency Rust interface for Linux Live Update Orchestrator (/dev/liveupdate) and systemd 262 LUOSession="
+description = "Zero-dependency Rust interface for Linux Live Update Orchestrator (/dev/liveupdate) and sd_notify/sd_listen_fds handoff"
 
 [lib]
 name = "luo_rs"

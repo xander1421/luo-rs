@@ -1,15 +1,26 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Real C ABI oracle compiled directly against installed Linux UAPI headers
- * (<linux/liveupdate.h> + <sys/socket.h>) to verify luo-rs's #[repr(C)] struct
- * sizes, field offsets, and ioctl numbers never drift from kernel headers.
+ * Real C ABI oracle compiled directly against Linux UAPI headers
+ * (<linux/liveupdate.h> + <sys/socket.h> + <sys/un.h> + <poll.h> + <fcntl.h>)
+ * to verify luo-rs's #[repr(C)] struct sizes, field offsets, constants, and
+ * ioctl numbers match kernel & libc headers.
+ *
+ * Example:
+ *   gcc -Wall -Wextra -Werror -I/path/to/linux-hdr/include tests/abi_oracle.c -o /tmp/abi_oracle && /tmp/abi_oracle
  */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <linux/liveupdate.h>
 
 #define CHECK_EQ(expr, expect) do { \
@@ -62,7 +73,15 @@ int main(void)
     CHECK_EQ(offsetof(struct liveupdate_session_get_name, reserved), 4);
     CHECK_EQ(offsetof(struct liveupdate_session_get_name, name), 8);
 
-    /* Socket / SCM_RIGHTS FFI layout on 64-bit LE Linux */
+    /* Socket / SCM_RIGHTS / poll / fcntl FFI layouts & constants on 64-bit LE Linux */
+    CHECK_EQ(sizeof(struct sockaddr_un), 110);
+    CHECK_EQ(offsetof(struct sockaddr_un, sun_family), 0);
+    CHECK_EQ(offsetof(struct sockaddr_un, sun_path), 2);
+
+    CHECK_EQ(sizeof(struct iovec), 16);
+    CHECK_EQ(offsetof(struct iovec, iov_base), 0);
+    CHECK_EQ(offsetof(struct iovec, iov_len), 8);
+
     CHECK_EQ(sizeof(struct msghdr), 56);
     CHECK_EQ(offsetof(struct msghdr, msg_name), 0);
     CHECK_EQ(offsetof(struct msghdr, msg_namelen), 8);
@@ -78,8 +97,37 @@ int main(void)
     CHECK_EQ(offsetof(struct cmsghdr, cmsg_type), 12);
     CHECK_EQ(CMSG_LEN(sizeof(int)), 20);
     CHECK_EQ(CMSG_SPACE(sizeof(int)), 24);
-    CHECK_EQ(MSG_NOSIGNAL, 0x4000);
 
-    printf("C ABI ORACLE PASS: all liveupdate.h + msghdr/cmsghdr sizes, offsets, and ioctls match\n");
+    CHECK_EQ(sizeof(struct pollfd), 8);
+    CHECK_EQ(offsetof(struct pollfd, fd), 0);
+    CHECK_EQ(offsetof(struct pollfd, events), 4);
+    CHECK_EQ(offsetof(struct pollfd, revents), 6);
+
+    CHECK_EQ(AF_UNIX, 1);
+    CHECK_EQ(SOCK_DGRAM, 2);
+    CHECK_EQ(SOCK_CLOEXEC, 02000000);
+    CHECK_EQ(SOL_SOCKET, 1);
+    CHECK_EQ(SCM_RIGHTS, 1);
+    CHECK_EQ(MSG_NOSIGNAL, 0x4000);
+    CHECK_EQ(F_GETFD, 1);
+    CHECK_EQ(F_SETFD, 2);
+    CHECK_EQ(FD_CLOEXEC, 1);
+    CHECK_EQ(O_CLOEXEC, 02000000);
+    CHECK_EQ(MFD_CLOEXEC, 0x0001);
+    CHECK_EQ(POLLIN, 0x0001);
+    CHECK_EQ(POLLERR, 0x0008);
+    CHECK_EQ(POLLHUP, 0x0010);
+    CHECK_EQ(POLLNVAL, 0x0020);
+    CHECK_EQ(EBUSY, 16);
+    CHECK_EQ(EEXIST, 17);
+    CHECK_EQ(EINVAL, 22);
+    CHECK_EQ(ENOENT, 2);
+#if defined(__x86_64__)
+    CHECK_EQ(__NR_memfd_create, 319);
+#elif defined(__aarch64__) || defined(__riscv)
+    CHECK_EQ(__NR_memfd_create, 279);
+#endif
+
+    printf("C ABI ORACLE PASS: all liveupdate.h + socket/poll/fcntl sizes, offsets, constants, and ioctls match\n");
     return 0;
 }
