@@ -10,13 +10,20 @@
 //!   Retrieves the preserved `memfd` (and optional PCI LUO fd) across real `kexec`,
 //!   verifies every byte and SHA-256 digest against the deterministic payload, and
 //!   finishes the LUO session.
+//! - `rearm <session> <size_mib> [pci_dev_path ...]`:
+//!   Multi-hop Live Update handoff: retrieves & verifies the incoming preserved
+//!   `memfd` (and optional PCI LUO fds), calls `LIVEUPDATE_SESSION_FINISH` and
+//!   closes the incoming session, creates a fresh outgoing LUO session with the
+//!   same kernel session name, re-preserves the exact same `memfd` and PCI fds,
+//!   and pushes the new outgoing session FD via `NOTIFY_SOCKET` (`FDSTORE=1`).
 //! - `systemd-daemon <fd_name> <size_mib>`:
 //!   Runs under `systemd` 262 with `LUOSession=<fd_name>` and
-//!   `FileDescriptorStorePreserve=yes`: tries retrieving warm RAM first; on cold
-//!   boot populates and preserves it, keeping the memfd open until SIGTERM.
+//!   `FileDescriptorStorePreserve=yes`: on warm restore retrieves & verifies RAM,
+//!   finishes the incoming session, creates a fresh outgoing session, re-arms it,
+//!   and updates systemd's FD store via `NOTIFY_SOCKET`.
 
 use luo_rs::sha256::{Sha256, hex};
-use luo_rs::{LiveUpdate, LuoSession, create_memfd};
+use luo_rs::{LiveUpdate, LuoSession, create_memfd, sd_notify_fdstore, sd_notify_fdstore_remove};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::FromRawFd;
@@ -171,6 +178,58 @@ fn run() -> io::Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(50));
             Ok(())
         }
+        "rearm" => {
+            let (sess, source) = acquire_session(session_name, true)?;
+            let kernel_name = sess.name()?;
+            let pci_paths: Vec<&str> = args.iter().skip(4).map(String::as_str).collect();
+            for idx in 0..pci_paths.len() {
+                let token = TOKEN_PCI_DEV + idx as u64;
+                let pci_fd = sess.retrieve_fd(token)?;
+                println!(
+                    "LUO-RS: retrieved incoming PCI device #{idx} fd={} (token=0x{token:x})",
+                    std::os::fd::AsRawFd::as_raw_fd(&pci_fd)
+                );
+                drop(pci_fd);
+            }
+            let owned = sess.retrieve_fd(TOKEN_WARM_MEMFD)?;
+            let mut mfd = unsafe { File::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(owned)) };
+            let digest = verify_memfd(&mut mfd, total_bytes)?;
+            sess.finish()?;
+            drop(sess);
+
+            // Incoming session is finished & closed; create a fresh OUTGOING session
+            // (kernel/liveupdate/luo_session.c forbids PRESERVE_FD on incoming sessions)
+            // and re-preserve the EXACT same warm memfd + PCI devices for the next kexec!
+            let out_sess = {
+                let luo = LiveUpdate::open()
+                    .map_err(|e| io::Error::new(e.kind(), format!("open /dev/liveupdate: {e}")))?;
+                luo.create_session(&kernel_name).map_err(|e| {
+                    io::Error::new(e.kind(), format!("create_session({kernel_name}): {e}"))
+                })?
+            };
+            out_sess
+                .preserve_fd(&mfd, TOKEN_WARM_MEMFD)
+                .map_err(|e| io::Error::new(e.kind(), format!("re-preserve memfd: {e}")))?;
+            let mut _pci_kept: Vec<File> = Vec::new();
+            for (idx, pci_path) in pci_paths.iter().enumerate() {
+                let token = TOKEN_PCI_DEV + idx as u64;
+                let pf = OpenOptions::new().read(true).write(true).open(pci_path)?;
+                out_sess.preserve_fd(&pf, token).map_err(|e| {
+                    io::Error::new(e.kind(), format!("re-preserve {pci_path}: {e}"))
+                })?;
+                println!("LUO-RS: re-preserved PCI device {pci_path} (token=0x{token:x})");
+                _pci_kept.push(pf);
+            }
+            let stored = sd_notify_fdstore(session_name, &out_sess)?;
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            println!(
+                "\nLUO-RS: REARMED session='{kernel_name}' via={source} fdstore={stored} size={size_mib}MiB sha256={}",
+                hex(&digest)
+            );
+            let _ = io::stdout().flush();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Ok(())
+        }
         "systemd-daemon" => {
             let sess = LuoSession::from_systemd(session_name)?.ok_or_else(|| {
                 io::Error::new(
@@ -189,9 +248,20 @@ fn run() -> io::Result<()> {
                         hex(&digest)
                     );
                     sess.finish()?;
-                    // Re-preserve for the NEXT live update cycle.
-                    sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
-                    println!("LUO-RS: re-armed warm memfd for next kexec");
+                    drop(sess);
+                    let _ = sd_notify_fdstore_remove(session_name);
+
+                    // Create a fresh outgoing session for the next Live Update cycle,
+                    // then release exclusive /dev/liveupdate immediately before sleeping.
+                    let out_sess = {
+                        let luo = LiveUpdate::open()?;
+                        luo.create_session(&kernel_name)?
+                    };
+                    out_sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
+                    let stored = sd_notify_fdstore(session_name, &out_sess)?;
+                    println!(
+                        "LUO-RS: re-armed fresh outgoing session='{kernel_name}' fdstore={stored}"
+                    );
                     loop {
                         std::thread::sleep(std::time::Duration::from_secs(3600));
                     }

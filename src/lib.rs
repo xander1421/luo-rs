@@ -31,6 +31,50 @@ const SYS_MEMFD_CREATE: isize = 279;
 
 const MFD_CLOEXEC: u32 = 0x0001;
 const SD_LISTEN_FDS_START: RawFd = 3;
+const SOL_SOCKET: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
+const AF_UNIX: u16 = 1;
+const SOCK_DGRAM: i32 = 2;
+const SOCK_CLOEXEC: i32 = 0o2000000;
+
+#[repr(C)]
+struct SockAddrUn {
+    sun_family: u16,
+    sun_path: [u8; 108],
+}
+
+#[repr(C)]
+struct IoVec {
+    iov_base: *mut u8,
+    iov_len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    msg_name: *mut core::ffi::c_void,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: *mut IoVec,
+    msg_iovlen: usize,
+    msg_control: *mut core::ffi::c_void,
+    msg_controllen: usize,
+    msg_flags: i32,
+    _pad1: i32,
+}
+
+#[repr(C)]
+struct CmsgHdr {
+    cmsg_len: usize,
+    cmsg_level: i32,
+    cmsg_type: i32,
+}
+
+#[repr(C, align(8))]
+struct CmsgFdBuf {
+    hdr: CmsgHdr,
+    fd: i32,
+    _pad: i32,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -92,6 +136,8 @@ const _: () = {
 unsafe extern "C" {
     fn ioctl(fd: i32, request: usize, ...) -> i32;
     fn syscall(num: isize, ...) -> isize;
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    fn sendmsg(sockfd: i32, msg: *const MsgHdr, flags: i32) -> isize;
 }
 
 fn encode_session_name(name: &str) -> io::Result<[u8; LIVEUPDATE_SESSION_NAME_LENGTH]> {
@@ -329,9 +375,107 @@ pub fn find_systemd_fd(count: i32, fdnames: &str, wanted: &str) -> Option<RawFd>
     None
 }
 
+/// Send a `sd_notify` message (optionally attaching one FD via `SCM_RIGHTS`) to
+/// `socket_path` (supports both filesystem paths and `@abstract` sockets).
+pub fn sd_notify_to(socket_path: &str, payload: &str, attach_fd: Option<RawFd>) -> io::Result<()> {
+    let raw_bytes = socket_path.as_bytes();
+    if raw_bytes.is_empty() || raw_bytes.len() >= 108 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NOTIFY_SOCKET path length invalid",
+        ));
+    }
+    let mut addr = SockAddrUn {
+        sun_family: AF_UNIX,
+        sun_path: [0u8; 108],
+    };
+    let addr_len = if let Some(rest) = raw_bytes.strip_prefix(b"@") {
+        addr.sun_path[0] = 0;
+        addr.sun_path[1..1 + rest.len()].copy_from_slice(rest);
+        (2 + 1 + rest.len()) as u32
+    } else {
+        addr.sun_path[..raw_bytes.len()].copy_from_slice(raw_bytes);
+        (2 + raw_bytes.len() + 1) as u32
+    };
+
+    let sock_raw = unsafe { socket(AF_UNIX as i32, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+    if sock_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sock = unsafe { OwnedFd::from_raw_fd(sock_raw) };
+
+    let mut data = payload.as_bytes().to_vec();
+    let mut iov = IoVec {
+        iov_base: data.as_mut_ptr(),
+        iov_len: data.len(),
+    };
+    let mut cbuf = CmsgFdBuf {
+        hdr: CmsgHdr {
+            cmsg_len: size_of::<CmsgHdr>() + size_of::<i32>(),
+            cmsg_level: SOL_SOCKET,
+            cmsg_type: SCM_RIGHTS,
+        },
+        fd: attach_fd.unwrap_or(-1),
+        _pad: 0,
+    };
+    let (ctrl_ptr, ctrl_len) = if attach_fd.is_some() {
+        (
+            (&mut cbuf as *mut CmsgFdBuf).cast::<core::ffi::c_void>(),
+            size_of::<CmsgFdBuf>(),
+        )
+    } else {
+        (core::ptr::null_mut(), 0)
+    };
+
+    let msg = MsgHdr {
+        msg_name: (&mut addr as *mut SockAddrUn).cast::<core::ffi::c_void>(),
+        msg_namelen: addr_len,
+        _pad0: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: ctrl_ptr,
+        msg_controllen: ctrl_len,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    let sent = unsafe { sendmsg(sock.as_raw_fd(), &msg, 0) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Push a fresh outgoing LUO session FD into `systemd`'s File Descriptor Store
+/// via `NOTIFY_SOCKET` (`FDSTORE=1`, `FDNAME=<fd_name>`). Returns `Ok(false)` if
+/// `NOTIFY_SOCKET` is unset.
+pub fn sd_notify_fdstore(fd_name: &str, session: &LuoSession) -> io::Result<bool> {
+    let sock = match std::env::var("NOTIFY_SOCKET") {
+        Ok(v) if !v.is_empty() => v,
+        _ => return Ok(false),
+    };
+    let payload = format!("FDSTORE=1\nFDNAME={fd_name}\n");
+    sd_notify_to(&sock, &payload, Some(session.as_raw_fd()))?;
+    Ok(true)
+}
+
+/// Ask `systemd` to remove an old finished session FD by name from its FD store.
+pub fn sd_notify_fdstore_remove(fd_name: &str) -> io::Result<bool> {
+    let sock = match std::env::var("NOTIFY_SOCKET") {
+        Ok(v) if !v.is_empty() => v,
+        _ => return Ok(false),
+    };
+    let payload = format!("FDSTOREREMOVE=1\nFDNAME={fd_name}\n");
+    sd_notify_to(&sock, &payload, None)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe extern "C" {
+        fn recvmsg(sockfd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
+    }
 
     #[test]
     fn uapi_ioctl_numbers_match_linux_headers() {
@@ -370,5 +514,70 @@ mod tests {
         let mut out = Vec::new();
         f.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"liveupdate-real-ram");
+    }
+
+    #[test]
+    fn real_scm_rights_sd_notify_fdstore_roundtrip() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::unix::net::UnixDatagram;
+
+        let sock_path = format!(
+            "/tmp/luo-rs-notify-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixDatagram::bind(&sock_path).expect("bind unix dgram");
+
+        let mut mfd = create_memfd("scm-rights-test").expect("memfd");
+        mfd.write_all(b"hello-scm-rights").unwrap();
+        sd_notify_to(
+            &sock_path,
+            "FDSTORE=1\nFDNAME=warm-cache\n",
+            Some(mfd.as_raw_fd()),
+        )
+        .expect("sd_notify_to failed");
+
+        let mut payload = [0u8; 128];
+        let mut iov = IoVec {
+            iov_base: payload.as_mut_ptr(),
+            iov_len: payload.len(),
+        };
+        let mut cbuf = CmsgFdBuf {
+            hdr: CmsgHdr {
+                cmsg_len: 0,
+                cmsg_level: 0,
+                cmsg_type: 0,
+            },
+            fd: -1,
+            _pad: 0,
+        };
+        let mut msg = MsgHdr {
+            msg_name: core::ptr::null_mut(),
+            msg_namelen: 0,
+            _pad0: 0,
+            msg_iov: &mut iov,
+            msg_iovlen: 1,
+            msg_control: (&mut cbuf as *mut CmsgFdBuf).cast::<core::ffi::c_void>(),
+            msg_controllen: size_of::<CmsgFdBuf>(),
+            msg_flags: 0,
+            _pad1: 0,
+        };
+        let n = unsafe { recvmsg(listener.as_raw_fd(), &mut msg, 0) };
+        let _ = std::fs::remove_file(&sock_path);
+        assert!(n > 0);
+        assert_eq!(&payload[..n as usize], b"FDSTORE=1\nFDNAME=warm-cache\n");
+        assert_eq!(cbuf.hdr.cmsg_level, SOL_SOCKET);
+        assert_eq!(cbuf.hdr.cmsg_type, SCM_RIGHTS);
+        assert!(cbuf.fd >= 0);
+
+        let mut recv_file = unsafe { File::from_raw_fd(cbuf.fd) };
+        recv_file.seek(SeekFrom::Start(0)).unwrap();
+        let mut text = Vec::new();
+        recv_file.read_to_end(&mut text).unwrap();
+        assert_eq!(text, b"hello-scm-rights");
     }
 }
