@@ -56,6 +56,13 @@ fn populate_memfd(file: &mut File, total_bytes: u64) -> io::Result<[u8; 32]> {
 }
 
 fn verify_memfd(file: &mut File, total_bytes: u64) -> io::Result<[u8; 32]> {
+    let actual_len = file.metadata()?.len();
+    if actual_len != total_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("preserved memfd size mismatch: actual={actual_len} expect={total_bytes}"),
+        ));
+    }
     file.seek(SeekFrom::Start(0))?;
     let mut actual = vec![0u8; CHUNK_BYTES];
     let mut expect = vec![0u8; CHUNK_BYTES];
@@ -294,5 +301,46 @@ fn main() -> ExitCode {
             eprintln!("LUO-RS ERROR: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_memfd_catches_truncation_trailing_bytes_and_single_bitflip() {
+        let size = 128 * 1024u64;
+        let mut f = create_memfd("tamper-test").expect("memfd");
+        let orig = populate_memfd(&mut f, size).expect("populate");
+        assert_eq!(verify_memfd(&mut f, size).expect("valid"), orig);
+
+        // Trailing byte injection must be rejected.
+        f.seek(SeekFrom::End(0)).unwrap();
+        f.write_all(&[0x42]).unwrap();
+        assert_eq!(
+            verify_memfd(&mut f, size).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Restore exact length, flip 1 single bit at offset 65537 -> must fail.
+        f.set_len(size).unwrap();
+        f.seek(SeekFrom::Start(65537)).unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0x01;
+        f.seek(SeekFrom::Start(65537)).unwrap();
+        f.write_all(&b).unwrap();
+        assert_eq!(
+            verify_memfd(&mut f, size).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Truncated memfd must fail.
+        f.set_len(size - 1).unwrap();
+        assert_eq!(
+            verify_memfd(&mut f, size).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

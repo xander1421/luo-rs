@@ -31,6 +31,9 @@ const SYS_MEMFD_CREATE: isize = 279;
 
 const MFD_CLOEXEC: u32 = 0x0001;
 const SD_LISTEN_FDS_START: RawFd = 3;
+const F_GETFD: i32 = 1;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
 const AF_UNIX: u16 = 1;
@@ -135,9 +138,40 @@ const _: () = {
 
 unsafe extern "C" {
     fn ioctl(fd: i32, request: usize, ...) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn syscall(num: isize, ...) -> isize;
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn sendmsg(sockfd: i32, msg: *const MsgHdr, flags: i32) -> isize;
+}
+
+/// Set `FD_CLOEXEC` on `fd` so child processes never inherit privileged LUO FDs.
+pub fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { fcntl(fd, F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (flags & FD_CLOEXEC) == 0 {
+        let rc = unsafe { fcntl(fd, F_SETFD, flags | FD_CLOEXEC) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn validate_fd_name(fd_name: &str) -> io::Result<()> {
+    if fd_name.is_empty()
+        || fd_name.len() > 255
+        || fd_name
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b':' || b == b'\n' || b == b'\r')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FDNAME must be 1..255 printable ASCII bytes without ':' or control chars",
+        ));
+    }
+    Ok(())
 }
 
 fn encode_session_name(name: &str) -> io::Result<[u8; LIVEUPDATE_SESSION_NAME_LENGTH]> {
@@ -247,6 +281,8 @@ impl LuoSession {
         };
         let names_str = std::env::var("LISTEN_FDNAMES").unwrap_or_default();
         if let Some(raw_fd) = find_systemd_fd(count, &names_str, fd_name) {
+            // Set FD_CLOEXEC per sd_listen_fds(3) so child processes cannot inherit the LUO session.
+            set_cloexec(raw_fd)?;
             return Ok(Some(Self {
                 fd: unsafe { OwnedFd::from_raw_fd(raw_fd) },
             }));
@@ -364,12 +400,13 @@ pub fn create_memfd(name: &str) -> io::Result<File> {
 }
 
 pub fn find_systemd_fd(count: i32, fdnames: &str, wanted: &str) -> Option<RawFd> {
-    if count <= 0 {
+    if count <= 0 || wanted.is_empty() {
         return None;
     }
     for (idx, name) in fdnames.split(':').take(count as usize).enumerate() {
         if name == wanted {
-            return Some(SD_LISTEN_FDS_START + idx as RawFd);
+            let offset = i32::try_from(idx).ok()?;
+            return SD_LISTEN_FDS_START.checked_add(offset);
         }
     }
     None
@@ -379,10 +416,14 @@ pub fn find_systemd_fd(count: i32, fdnames: &str, wanted: &str) -> Option<RawFd>
 /// `socket_path` (supports both filesystem paths and `@abstract` sockets).
 pub fn sd_notify_to(socket_path: &str, payload: &str, attach_fd: Option<RawFd>) -> io::Result<()> {
     let raw_bytes = socket_path.as_bytes();
-    if raw_bytes.is_empty() || raw_bytes.len() >= 108 {
+    if raw_bytes.len() < 2
+        || raw_bytes.len() >= 108
+        || raw_bytes.contains(&0)
+        || (raw_bytes[0] != b'/' && raw_bytes[0] != b'@')
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "NOTIFY_SOCKET path length invalid",
+            "NOTIFY_SOCKET must be an absolute path or @abstract socket without NUL bytes",
         ));
     }
     let mut addr = SockAddrUn {
@@ -449,6 +490,7 @@ pub fn sd_notify_to(socket_path: &str, payload: &str, attach_fd: Option<RawFd>) 
 /// via `NOTIFY_SOCKET` (`FDSTORE=1`, `FDNAME=<fd_name>`). Returns `Ok(false)` if
 /// `NOTIFY_SOCKET` is unset.
 pub fn sd_notify_fdstore(fd_name: &str, session: &LuoSession) -> io::Result<bool> {
+    validate_fd_name(fd_name)?;
     let sock = match std::env::var("NOTIFY_SOCKET") {
         Ok(v) if !v.is_empty() => v,
         _ => return Ok(false),
@@ -460,6 +502,7 @@ pub fn sd_notify_fdstore(fd_name: &str, session: &LuoSession) -> io::Result<bool
 
 /// Ask `systemd` to remove an old finished session FD by name from its FD store.
 pub fn sd_notify_fdstore_remove(fd_name: &str) -> io::Result<bool> {
+    validate_fd_name(fd_name)?;
     let sock = match std::env::var("NOTIFY_SOCKET") {
         Ok(v) if !v.is_empty() => v,
         _ => return Ok(false),
@@ -579,5 +622,32 @@ mod tests {
         let mut text = Vec::new();
         recv_file.read_to_end(&mut text).unwrap();
         assert_eq!(text, b"hello-scm-rights");
+    }
+
+    #[test]
+    fn rejects_sd_notify_header_injection_and_bad_socket_paths() {
+        assert!(validate_fd_name("warm-cache").is_ok());
+        assert!(validate_fd_name("").is_err());
+        assert!(validate_fd_name("ok\nSTOPPING=1").is_err());
+        assert!(validate_fd_name("ok\rSTATUS=bad").is_err());
+        assert!(validate_fd_name("a:b").is_err());
+        assert!(validate_fd_name("a\0b").is_err());
+
+        assert!(sd_notify_to("", "READY=1", None).is_err());
+        assert!(sd_notify_to("/", "READY=1", None).is_err());
+        assert!(sd_notify_to("@", "READY=1", None).is_err());
+        assert!(sd_notify_to("relative/notify.sock", "READY=1", None).is_err());
+        assert!(sd_notify_to("/tmp/bad\0path", "READY=1", None).is_err());
+    }
+
+    #[test]
+    fn set_cloexec_marks_fd_close_on_exec() {
+        let f = create_memfd("cloexec-test").expect("memfd");
+        let raw = f.as_raw_fd();
+        // Clear CLOEXEC first, then prove set_cloexec restores it.
+        assert_eq!(unsafe { fcntl(raw, F_SETFD, 0) }, 0);
+        assert_eq!(unsafe { fcntl(raw, F_GETFD) } & FD_CLOEXEC, 0);
+        set_cloexec(raw).expect("set_cloexec");
+        assert_ne!(unsafe { fcntl(raw, F_GETFD) } & FD_CLOEXEC, 0);
     }
 }
