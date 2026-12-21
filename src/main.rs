@@ -118,12 +118,13 @@ fn run() -> io::Result<()> {
             let mut mfd = create_memfd("luo-rs-warmcache")?;
             let digest = populate_memfd(&mut mfd, total_bytes)?;
             sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
-            let mut _pci_kept: Option<File> = None;
-            if let Some(pci_path) = args.get(4) {
+            let mut _pci_kept: Vec<File> = Vec::new();
+            for (idx, pci_path) in args.iter().skip(4).enumerate() {
+                let token = TOKEN_PCI_DEV + idx as u64;
                 let pf = OpenOptions::new().read(true).write(true).open(pci_path)?;
-                sess.preserve_fd(&pf, TOKEN_PCI_DEV)?;
-                println!("LUO-RS: preserved PCI device {pci_path} (token=0x{TOKEN_PCI_DEV:x})");
-                _pci_kept = Some(pf);
+                sess.preserve_fd(&pf, token)?;
+                println!("LUO-RS: preserved PCI device {pci_path} (token=0x{token:x})");
+                _pci_kept.push(pf);
             }
             println!(
                 "\nLUO-RS: PRESERVED session='{kernel_name}' via={source} size={size_mib}MiB sha256={}",
@@ -136,11 +137,21 @@ fn run() -> io::Result<()> {
         "retrieve" => {
             let (sess, source) = acquire_session(session_name, true)?;
             let kernel_name = sess.name()?;
-            let verify_pci = args.get(4).map(|s| s == "pci").unwrap_or(false);
-            if verify_pci {
-                let pci_fd = sess.retrieve_fd(TOKEN_PCI_DEV)?;
+            let pci_count: usize = args
+                .get(4)
+                .map(|s| {
+                    if s == "pci" {
+                        1
+                    } else {
+                        s.parse::<usize>().unwrap_or(0)
+                    }
+                })
+                .unwrap_or(0);
+            for idx in 0..pci_count {
+                let token = TOKEN_PCI_DEV + idx as u64;
+                let pci_fd = sess.retrieve_fd(token)?;
                 println!(
-                    "LUO-RS: retrieved PCI device fd={} (token=0x{TOKEN_PCI_DEV:x})",
+                    "LUO-RS: retrieved PCI device #{idx} fd={} (token=0x{token:x})",
                     std::os::fd::AsRawFd::as_raw_fd(&pci_fd)
                 );
                 drop(pci_fd);
@@ -150,6 +161,7 @@ fn run() -> io::Result<()> {
             let digest = verify_memfd(&mut mfd, total_bytes)?;
             drop(mfd);
             sess.finish()?;
+            std::thread::sleep(std::time::Duration::from_millis(30));
             println!(
                 "\nLUO-RS: VERIFIED+FINISHED session='{kernel_name}' via={source} size={size_mib}MiB sha256={}",
                 hex(&digest)
