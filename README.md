@@ -14,7 +14,7 @@ Zero-dependency Rust interface for the Linux Live Update Orchestrator (`/dev/liv
   - `preserve <session> <size_mib> [--hold] [--barrier] [pci_dev_path ...]`
   - `retrieve <session> <size_mib> [pci|<count>]`
   - `rearm <session> <size_mib> [--hold] [--barrier] [pci_dev_path ...]`
-  - `systemd-daemon <fd_name> <size_mib>` (for `examples/luo-warmcache.service` — **experimental; not yet verified against a live `systemd 262` PID 1 instance**, including systemd 262's LUO session-name namespace policy)
+  - `systemd-daemon <fd_name> <size_mib>` (for `examples/luo-warmcache.service` — cold-start `LUOSession=` adoption and same-kernel `systemctl restart` `EEXIST`/async-close recovery verified live on bare-metal `systemd 262.2` PID 1 + Linux `7.4.0-rc6`; bare-metal `systemctl kexec` warm restore across `systemd-shutdown` serialization not yet run, cross-kexec warm restore verified in KVM)
 
 ## Verification
 
@@ -31,4 +31,6 @@ cargo build --release --target x86_64-unknown-linux-musl
 gcc -Wall -Wextra -Werror -I/path/to/linux-hdr/include tests/abi_oracle.c -o /tmp/abi_oracle && /tmp/abi_oracle
 ```
 
-End-to-end verified inside KVM on Linux `7.4.0-rc6` (`liveupdate/linux.git` `next` + local experimental `EXPORT_SYMBOL_GPL` patch for modular PCI drivers; `CONFIG_KASAN=y`, `CONFIG_PROVE_LOCKING=y`, `CONFIG_DEBUG_KOBJECT_RELEASE=y`) across 2-hop real `kexec_file_load` + `RB_KEXEC` preserving a 64 MiB `memfd` (byte-for-byte + identical SHA-256 across 3 kernels) and a test PCIe device (`/dev/nv-luo-test-0000:00:04.0`). Note that upstream `liveupdate/linux.git` `next` supports `memfd` preservation natively; modular out-of-tree PCI handlers require kernel exports not yet upstream.
+Verified on:
+- **Bare metal (Linux `7.4.0-rc6` with `kho=on liveupdate=on` + live `systemd 262.2` PID 1):** direct `/dev/liveupdate` 64 MiB `memfd` preservation, `systemd-daemon` cold start via `LUOSession=` (`FD Store: 1`, kernel session `luo-bm-test.s-*`), and same-kernel `systemctl restart` recovery (handling `systemd`'s detached `asynchronous_close()` `EEXIST` race via `create_session_with_retry()`). Bare-metal `systemctl kexec` warm restore across `systemd-shutdown` serialization has not yet been run.
+- **KVM (Linux `7.4.0-rc6` `liveupdate/linux.git` `next` + local experimental `EXPORT_SYMBOL_GPL` patch; `CONFIG_KASAN=y`, `CONFIG_PROVE_LOCKING=y`, `CONFIG_DEBUG_KOBJECT_RELEASE=y`):** 2-hop real `kexec_file_load` + `RB_KEXEC` preserving a 64 MiB `memfd` (byte-for-byte + identical SHA-256 across 3 kernels) and a test PCIe device (`/dev/nv-luo-test-0000:00:04.0`). Upstream `liveupdate/linux.git` `next` supports `memfd` preservation natively; modular out-of-tree PCI handlers require kernel exports not yet upstream.

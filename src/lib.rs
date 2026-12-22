@@ -69,6 +69,7 @@ const POLLERR: i16 = 0x0008;
 const POLLHUP: i16 = 0x0010;
 const POLLNVAL: i16 = 0x0020;
 const EBUSY: i32 = 16;
+const EEXIST: i32 = 17;
 
 static CLAIMED_LISTEN_FDS: OnceLock<Mutex<BTreeSet<RawFd>>> = OnceLock::new();
 
@@ -350,6 +351,31 @@ impl LiveUpdate {
         let fd = unsafe { OwnedFd::from_raw_fd(args.fd) };
         set_cloexec(fd.as_raw_fd())?;
         Ok(LuoSession { fd })
+    }
+
+    /// Create an outgoing LUO session with bounded backoff on `EEXIST`.
+    ///
+    /// Needed right after `FDSTOREREMOVE=1` + `BARRIER=1` under `systemd`:
+    /// `service_fd_store_unlink_full()` closes removed FDs via `asynchronous_close()`
+    /// on a detached `(sd-close)` thread, so `luo_session_release()` for a large
+    /// preserved memfd can still be in flight briefly after `BARRIER=1` returns.
+    pub fn create_session_with_retry(
+        &self,
+        name: &str,
+        max_attempts: usize,
+        delay: Duration,
+    ) -> io::Result<LuoSession> {
+        let attempts = max_attempts.max(1);
+        for attempt in 0..attempts {
+            match self.create_session(name) {
+                Ok(sess) => return Ok(sess),
+                Err(e) if e.raw_os_error() == Some(EEXIST) && attempt + 1 < attempts => {
+                    std::thread::sleep(delay);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("attempts >= 1 always returns in loop")
     }
 
     pub fn retrieve_session(&self, name: &str) -> io::Result<LuoSession> {
@@ -729,7 +755,7 @@ pub fn sd_notify_barrier_to(socket_path: &str, timeout: Duration) -> io::Result<
     // SAFETY: `pipe2` returned two fresh, uniquely owned pipe descriptors.
     let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
-    sd_notify_to(socket_path, "BARRIER=1\n", Some(write_fd.as_raw_fd()))?;
+    sd_notify_to(socket_path, "BARRIER=1", Some(write_fd.as_raw_fd()))?;
     drop(write_fd);
 
     let deadline = Instant::now() + timeout;
@@ -982,7 +1008,7 @@ mod tests {
                 recv_one_scm_fd(peer_sock.as_raw_fd());
             assert_eq!(cmsg_level, SOL_SOCKET);
             assert_eq!(cmsg_type, SCM_RIGHTS);
-            assert_eq!(payload, b"BARRIER=1\n");
+            assert_eq!(payload, b"BARRIER=1");
             drop(pipe_write_end);
         });
         sd_notify_barrier_to(&sock_path, Duration::from_secs(2)).expect("barrier must pass");
@@ -996,7 +1022,7 @@ mod tests {
                 recv_one_scm_fd(peer_sock2.as_raw_fd());
             assert_eq!(cmsg_level, SOL_SOCKET);
             assert_eq!(cmsg_type, SCM_RIGHTS);
-            assert_eq!(payload, b"BARRIER=1\n");
+            assert_eq!(payload, b"BARRIER=1");
             let _ = rx.recv();
             drop(held_write_end);
         });

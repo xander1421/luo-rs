@@ -296,9 +296,10 @@ fn run() -> io::Result<()> {
             let out_sess = {
                 let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))
                     .map_err(|e| io::Error::new(e.kind(), format!("open /dev/liveupdate: {e}")))?;
-                luo.create_session(&kernel_name).map_err(|e| {
-                    io::Error::new(e.kind(), format!("create_session({kernel_name}): {e}"))
-                })?
+                luo.create_session_with_retry(&kernel_name, 100, Duration::from_millis(10))
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("create_session({kernel_name}): {e}"))
+                    })?
             };
             out_sess
                 .preserve_fd(&mfd, TOKEN_WARM_MEMFD)
@@ -373,8 +374,17 @@ fn run() -> io::Result<()> {
                     // Create a fresh outgoing session for the next Live Update cycle,
                     // then release exclusive /dev/liveupdate immediately before sleeping.
                     let out_sess = {
-                        let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))?;
-                        luo.create_session(&kernel_name)?
+                        let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))
+                            .map_err(|e| {
+                                io::Error::new(e.kind(), format!("open /dev/liveupdate: {e}"))
+                            })?;
+                        luo.create_session_with_retry(&kernel_name, 100, Duration::from_millis(10))
+                            .map_err(|e| {
+                                io::Error::new(
+                                    e.kind(),
+                                    format!("re-create outgoing session '{kernel_name}': {e}"),
+                                )
+                            })?
                     };
                     out_sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
                     if !sd_notify_fdstore(session_name, &out_sess)? {
@@ -415,8 +425,26 @@ fn run() -> io::Result<()> {
                             let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
                             let fresh = {
                                 let luo =
-                                    LiveUpdate::open_with_retry(20, Duration::from_millis(50))?;
-                                luo.create_session(&kernel_name)?
+                                    LiveUpdate::open_with_retry(20, Duration::from_millis(50))
+                                        .map_err(|e| {
+                                            io::Error::new(
+                                                e.kind(),
+                                                format!("open /dev/liveupdate on restart: {e}"),
+                                            )
+                                        })?;
+                                luo.create_session_with_retry(
+                                    &kernel_name,
+                                    100,
+                                    Duration::from_millis(10),
+                                )
+                                .map_err(|e| {
+                                    io::Error::new(
+                                        e.kind(),
+                                        format!(
+                                            "recreate session '{kernel_name}' after FDSTOREREMOVE: {e}"
+                                        ),
+                                    )
+                                })?
                             };
                             fresh.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
                             if !sd_notify_fdstore(session_name, &fresh)? {
