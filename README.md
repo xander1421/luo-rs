@@ -14,7 +14,7 @@ Zero-dependency Rust interface for the Linux Live Update Orchestrator (`/dev/liv
   - `preserve <session> <size_mib> [--hold] [--barrier] [pci_dev_path ...]`
   - `retrieve <session> <size_mib> [pci|<count>]`
   - `rearm <session> <size_mib> [--hold] [--barrier] [pci_dev_path ...]`
-  - `systemd-daemon <fd_name> <size_mib>` (for `examples/luo-warmcache.service` — cold-start `LUOSession=` adoption, same-kernel `systemctl restart` `EEXIST`/async-close recovery, `STATUS=` reporting, and real bare-metal `systemctl kexec` warm restore verified live on `systemd 262.2` PID 1 + Linux `7.4.0-rc6`)
+  - `systemd-daemon <fd_name> <size_mib>` (for `examples/luo-warmcache.service` — cold-start `LUOSession=` adoption, same-kernel `systemctl restart` `EEXIST`/async-close recovery, `ENOENT` empty-session recovery, `STATUS=` reporting, and bare-metal `systemctl kexec` warm restore verified live on `systemd 262.2` PID 1 + Linux `7.4.0-rc6` for the core daemon flow; `STATUS=` and `ENOENT` paths covered by unit tests pending next bare-metal kexec deploy)
   - `bench <size_mib>` (non-simulated scalar vs SHA-NI + zero-copy `mmap` populate/verify benchmark)
 
 ## Verification

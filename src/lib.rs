@@ -23,7 +23,7 @@ use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{align_of, offset_of, size_of};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1029,6 +1029,17 @@ pub fn sd_notify_ready() -> io::Result<bool> {
     Ok(true)
 }
 
+fn sd_notify_ready_with_status_to(sock: &str, status: &str) -> io::Result<()> {
+    if status.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sd_notify STATUS must not contain NUL, LF, or CR",
+        ));
+    }
+    let payload = format!("READY=1\nSTATUS={status}\n");
+    sd_notify_to(sock, &payload, None)
+}
+
 /// Notify `systemd` (`Type=notify`) with `READY=1` and a human-readable `STATUS=` line
 /// (visible in `systemctl status`). Rejects NUL/newline/carriage-return to prevent
 /// notification field injection. Returns `Ok(false)` if `NOTIFY_SOCKET` is unset.
@@ -1043,22 +1054,26 @@ pub fn sd_notify_ready_with_status(status: &str) -> io::Result<bool> {
         Ok(v) if !v.is_empty() => v,
         _ => return Ok(false),
     };
-    let payload = format!("READY=1\nSTATUS={status}\n");
-    sd_notify_to(&sock, &payload, None)?;
+    sd_notify_ready_with_status_to(&sock, status)?;
     Ok(true)
+}
+
+fn sd_notify_fdstore_file_to<F: AsFd>(sock: &str, fd_name: &str, file: &F) -> io::Result<()> {
+    validate_fd_name(fd_name)?;
+    let payload = format!("FDSTORE=1\nFDNAME={fd_name}\n");
+    sd_notify_to(sock, &payload, Some(file.as_fd().as_raw_fd()))
 }
 
 /// Push any file descriptor (for example a sealed `memfd` under systemd 262 Mode 1
 /// `FileDescriptorStorePreserve=yes` without `LUOSession=`) into `systemd`'s File
 /// Descriptor Store via `NOTIFY_SOCKET`. Returns `Ok(false)` if `NOTIFY_SOCKET` is unset.
-pub fn sd_notify_fdstore_file<F: AsRawFd>(fd_name: &str, file: &F) -> io::Result<bool> {
+pub fn sd_notify_fdstore_file<F: AsFd>(fd_name: &str, file: &F) -> io::Result<bool> {
     validate_fd_name(fd_name)?;
     let sock = match std::env::var("NOTIFY_SOCKET") {
         Ok(v) if !v.is_empty() => v,
         _ => return Ok(false),
     };
-    let payload = format!("FDSTORE=1\nFDNAME={fd_name}\n");
-    sd_notify_to(&sock, &payload, Some(file.as_raw_fd()))?;
+    sd_notify_fdstore_file_to(&sock, fd_name, file)?;
     Ok(true)
 }
 
@@ -1466,11 +1481,17 @@ mod tests {
         );
         let _ = std::fs::remove_file(&sock_path);
         let listener = std::os::unix::net::UnixDatagram::bind(&sock_path).expect("bind");
-        let payload = "READY=1\nSTATUS=LUO warm-restored 64MiB\n";
-        sd_notify_to(&sock_path, payload, None).expect("send status");
+        let status = "LUO warm-restored 64MiB";
+        sd_notify_ready_with_status_to(&sock_path, status).expect("send status");
         let mut buf = [0u8; 128];
         let n = listener.recv(&mut buf).expect("recv");
+        assert_eq!(&buf[..n], format!("READY=1\nSTATUS={status}\n").as_bytes());
+
+        // Exercise sd_notify_fdstore_file_to with an owned sealed memfd (AsFd I/O safety).
+        let memfd = create_memfd("fdstore-file-test").expect("memfd");
+        sd_notify_fdstore_file_to(&sock_path, "warm-memfd", &memfd).expect("send fdstore file");
+        let n2 = listener.recv(&mut buf).expect("recv fdstore");
         let _ = std::fs::remove_file(&sock_path);
-        assert_eq!(&buf[..n], payload.as_bytes());
+        assert_eq!(&buf[..n2], b"FDSTORE=1\nFDNAME=warm-memfd\n");
     }
 }
