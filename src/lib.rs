@@ -1029,6 +1029,39 @@ pub fn sd_notify_ready() -> io::Result<bool> {
     Ok(true)
 }
 
+/// Notify `systemd` (`Type=notify`) with `READY=1` and a human-readable `STATUS=` line
+/// (visible in `systemctl status`). Rejects NUL/newline/carriage-return to prevent
+/// notification field injection. Returns `Ok(false)` if `NOTIFY_SOCKET` is unset.
+pub fn sd_notify_ready_with_status(status: &str) -> io::Result<bool> {
+    if status.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sd_notify STATUS must not contain NUL, LF, or CR",
+        ));
+    }
+    let sock = match std::env::var("NOTIFY_SOCKET") {
+        Ok(v) if !v.is_empty() => v,
+        _ => return Ok(false),
+    };
+    let payload = format!("READY=1\nSTATUS={status}\n");
+    sd_notify_to(&sock, &payload, None)?;
+    Ok(true)
+}
+
+/// Push any file descriptor (for example a sealed `memfd` under systemd 262 Mode 1
+/// `FileDescriptorStorePreserve=yes` without `LUOSession=`) into `systemd`'s File
+/// Descriptor Store via `NOTIFY_SOCKET`. Returns `Ok(false)` if `NOTIFY_SOCKET` is unset.
+pub fn sd_notify_fdstore_file<F: AsRawFd>(fd_name: &str, file: &F) -> io::Result<bool> {
+    validate_fd_name(fd_name)?;
+    let sock = match std::env::var("NOTIFY_SOCKET") {
+        Ok(v) if !v.is_empty() => v,
+        _ => return Ok(false),
+    };
+    let payload = format!("FDSTORE=1\nFDNAME={fd_name}\n");
+    sd_notify_to(&sock, &payload, Some(file.as_raw_fd()))?;
+    Ok(true)
+}
+
 /// Push a fresh outgoing LUO session FD into `systemd`'s File Descriptor Store
 /// via `NOTIFY_SOCKET` (`FDSTORE=1`, `FDNAME=<fd_name>`). Returns `Ok(false)` if
 /// `NOTIFY_SOCKET` is unset.
@@ -1036,14 +1069,7 @@ pub fn sd_notify_ready() -> io::Result<bool> {
 /// Note: successful return means the datagram was queued on `NOTIFY_SOCKET`; call
 /// [`sd_notify_barrier`] to synchronize until PID 1 processes the message.
 pub fn sd_notify_fdstore(fd_name: &str, session: &LuoSession) -> io::Result<bool> {
-    validate_fd_name(fd_name)?;
-    let sock = match std::env::var("NOTIFY_SOCKET") {
-        Ok(v) if !v.is_empty() => v,
-        _ => return Ok(false),
-    };
-    let payload = format!("FDSTORE=1\nFDNAME={fd_name}\n");
-    sd_notify_to(&sock, &payload, Some(session.as_raw_fd()))?;
-    Ok(true)
+    sd_notify_fdstore_file(fd_name, &session.fd)
 }
 
 /// Ask `systemd` to remove an old session FD by name from its FD store.
@@ -1410,5 +1436,42 @@ mod tests {
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&target);
         assert_eq!(err.raw_os_error(), Some(40)); // ELOOP
+    }
+
+    #[test]
+    fn sd_notify_ready_with_status_rejects_injection_and_delivers_status() {
+        assert_eq!(
+            sd_notify_ready_with_status("ok\nFDSTORE=1")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            sd_notify_ready_with_status("ok\rSTATUS=bad")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            sd_notify_ready_with_status("ok\0bad").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let sock_path = format!(
+            "/tmp/luo-rs-status-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = std::os::unix::net::UnixDatagram::bind(&sock_path).expect("bind");
+        let payload = "READY=1\nSTATUS=LUO warm-restored 64MiB\n";
+        sd_notify_to(&sock_path, payload, None).expect("send status");
+        let mut buf = [0u8; 128];
+        let n = listener.recv(&mut buf).expect("recv");
+        let _ = std::fs::remove_file(&sock_path);
+        assert_eq!(&buf[..n], payload.as_bytes());
     }
 }

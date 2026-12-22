@@ -31,7 +31,7 @@ use luo_rs::sha256::{Sha256, hex, sha_ni_supported};
 use luo_rs::{
     F_SEAL_SHRINK, F_SEAL_WRITE, LiveUpdate, LuoSession, MappedMemfd, O_NOFOLLOW, create_memfd,
     get_memfd_seals, sd_notify_barrier, sd_notify_fdstore, sd_notify_fdstore_remove,
-    sd_notify_ready, seal_memfd_immutable,
+    sd_notify_ready_with_status, seal_memfd_immutable,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -568,7 +568,12 @@ fn run() -> io::Result<()> {
                         ));
                     }
                     let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
-                    if !sd_notify_ready()? {
+                    let digest_hex = hex(&digest);
+                    let status = format!(
+                        "LUO warm-restored {size_mib}MiB sha256={}.. (re-armed)",
+                        &digest_hex[..16]
+                    );
+                    if !sd_notify_ready_with_status(&status)? {
                         return Err(io::Error::new(
                             io::ErrorKind::NotConnected,
                             "NOTIFY_SOCKET unavailable while signaling READY=1",
@@ -643,15 +648,19 @@ fn run() -> io::Result<()> {
                         }
                         Err(e) => return Err(e),
                     };
-                    if !sd_notify_ready()? {
+                    let digest_hex = hex(&digest);
+                    let status = format!(
+                        "LUO cold-armed {size_mib}MiB sha256={}.. (session={kernel_name})",
+                        &digest_hex[..16]
+                    );
+                    if !sd_notify_ready_with_status(&status)? {
                         return Err(io::Error::new(
                             io::ErrorKind::NotConnected,
                             "NOTIFY_SOCKET unavailable while signaling READY=1 on cold start",
                         ));
                     }
                     println!(
-                        "LUO-RS: COLD POPULATE+ARM session='{kernel_name}' size={size_mib}MiB sha256={}",
-                        hex(&digest)
+                        "LUO-RS: COLD POPULATE+ARM session='{kernel_name}' size={size_mib}MiB sha256={digest_hex}"
                     );
                     hold_forever(active_sess, mfd, Vec::new());
                 }
