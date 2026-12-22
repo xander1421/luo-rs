@@ -29,8 +29,9 @@
 
 use luo_rs::sha256::{Sha256, hex, sha_ni_supported};
 use luo_rs::{
-    LiveUpdate, LuoSession, MappedMemfd, O_NOFOLLOW, create_memfd, sd_notify_barrier,
-    sd_notify_fdstore, sd_notify_fdstore_remove, sd_notify_ready, seal_memfd_immutable,
+    F_SEAL_SHRINK, F_SEAL_WRITE, LiveUpdate, LuoSession, MappedMemfd, O_NOFOLLOW, create_memfd,
+    get_memfd_seals, sd_notify_barrier, sd_notify_fdstore, sd_notify_fdstore_remove,
+    sd_notify_ready, seal_memfd_immutable,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -79,7 +80,9 @@ fn populate_memfd(file: &mut File, total_bytes: u64) -> io::Result<[u8; 32]> {
     let mut off = 0u64;
     while off < total_bytes {
         let n = ((total_bytes - off) as usize).min(MMAP_WINDOW_BYTES);
-        let mut map = MappedMemfd::map(file, off, n, true)?;
+        // SAFETY: `file` is a freshly created private memfd just sized to `total_bytes`,
+        // unshared with any other process or mapping, and each window is dropped before the next.
+        let mut map = unsafe { MappedMemfd::map(file, off, n, true) }?;
         let slice = map.as_mut_slice().expect("rw mapping");
         fill_deterministic(slice, off);
         hasher.update(slice);
@@ -97,12 +100,21 @@ fn verify_memfd(file: &mut File, total_bytes: u64) -> io::Result<[u8; 32]> {
             format!("preserved memfd size mismatch: actual={actual_len} expect={total_bytes}"),
         ));
     }
+    let sealed_immutable = get_memfd_seals(file)
+        .map(|s| (s & (F_SEAL_WRITE | F_SEAL_SHRINK)) == (F_SEAL_WRITE | F_SEAL_SHRINK))
+        .unwrap_or(false);
     let mut expect = vec![0u8; CHUNK_BYTES];
     let mut actual_hash = Sha256::new();
     let mut off = 0u64;
     while off < total_bytes {
         let win = ((total_bytes - off) as usize).min(MMAP_WINDOW_BYTES);
-        let map = MappedMemfd::map(file, off, win, false)?;
+        let map = if sealed_immutable {
+            MappedMemfd::map_sealed_readonly(file, off, win)?
+        } else {
+            // SAFETY: `file` is owned exclusively by this process (either freshly retrieved
+            // from a legacy unsealed LUO session or local unit test) and `actual_len == total_bytes`.
+            unsafe { MappedMemfd::map(file, off, win, false) }?
+        };
         let actual_win = map.as_slice();
         let mut inner = 0usize;
         while inner < win {
@@ -192,7 +204,7 @@ fn run_bench(size_mib: u64) -> io::Result<()> {
     );
 
     // Also measure pure SHA-256 hashing throughput over the same mapped memfd (no fill overhead).
-    let map = MappedMemfd::map(&mfd_fast, 0, total_bytes as usize, false)?;
+    let map = MappedMemfd::map_sealed_readonly(&mfd_fast, 0, total_bytes as usize)?;
     let slice = map.as_slice();
     let t4 = Instant::now();
     let mut sw = Sha256::new_scalar();

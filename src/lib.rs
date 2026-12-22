@@ -710,12 +710,31 @@ pub struct MappedMemfd {
 impl MappedMemfd {
     /// Map `[offset, offset + len)` of `file` via `MAP_SHARED`.
     /// `offset` must be aligned to `sysconf(_SC_PAGESIZE)`; `len` must be in `1..=isize::MAX`.
-    pub fn map<F: AsRawFd>(file: &F, offset: u64, len: usize, writable: bool) -> io::Result<Self> {
+    ///
+    /// # Safety
+    /// Creating `&[u8]` or `&mut [u8]` over a `MAP_SHARED` mapping is sound only if:
+    /// 1. `offset + len` does not exceed the file's backing size for the mapping's entire
+    ///    lifetime (truncating or mapping past EOF triggers `SIGBUS` on access).
+    /// 2. No other mapping, file descriptor write, or external process mutates the mapped
+    ///    byte range while any returned `&[u8]` or `&mut [u8]` is live, and no second
+    ///    `MappedMemfd` overlaps `[offset, offset + len)` when `writable` is true.
+    ///
+    /// Prefer [`MappedMemfd::map_sealed_readonly`] for read-only access to sealed `memfd`s.
+    pub unsafe fn map<F: AsRawFd>(
+        file: &F,
+        offset: u64,
+        len: usize,
+        writable: bool,
+    ) -> io::Result<Self> {
         let page_size = system_page_size()?;
-        if len == 0 || len > isize::MAX as usize || (offset & (page_size - 1)) != 0 {
+        if len == 0
+            || len > isize::MAX as usize
+            || (offset & (page_size - 1)) != 0
+            || offset.checked_add(len as u64).is_none()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "mmap window must have len in 1..=isize::MAX and system-page-aligned offset",
+                "mmap window must have len in 1..=isize::MAX, system-page-aligned offset, and no u64 overflow",
             ));
         }
         let off = i64::try_from(offset).map_err(|_| {
@@ -748,6 +767,36 @@ impl MappedMemfd {
             len,
             writable,
         })
+    }
+
+    /// Safely map `[offset, offset + len)` read-only from a `memfd` sealed against both
+    /// writes and truncation (`F_SEAL_WRITE | F_SEAL_SHRINK`).
+    ///
+    /// Because the kernel guarantees no process can write or shrink the `memfd` once both
+    /// seals are active, and this constructor verifies `offset + len <= file_len`, the
+    /// returned immutable slice cannot observe concurrent mutation or `SIGBUS` truncation.
+    pub fn map_sealed_readonly(file: &File, offset: u64, len: usize) -> io::Result<Self> {
+        let seals = get_memfd_seals(file)?;
+        let required = F_SEAL_WRITE | F_SEAL_SHRINK;
+        if (seals & required) != required {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "memfd must hold F_SEAL_WRITE | F_SEAL_SHRINK for safe read-only mmap",
+            ));
+        }
+        let end = offset.checked_add(len as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "mmap range overflows u64")
+        })?;
+        let file_len = file.metadata()?.len();
+        if end > file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("mmap range {offset}..{end} exceeds file length {file_len}"),
+            ));
+        }
+        // SAFETY: `F_SEAL_WRITE | F_SEAL_SHRINK` guarantees immutability and non-truncation
+        // across all processes, and `offset + len <= file_len` prevents `SIGBUS` past EOF.
+        unsafe { Self::map(file, offset, len, false) }
     }
 
     /// Borrow the mapped region as an immutable byte slice.
@@ -1241,10 +1290,31 @@ mod tests {
         use std::io::Write;
         let mut f = create_memfd("seal-immutable-test").expect("memfd");
         f.set_len(8192).expect("set_len");
+        // Unsealed memfd must be rejected by safe `map_sealed_readonly`.
+        assert_eq!(
+            MappedMemfd::map_sealed_readonly(&f, 0, 8192)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         {
-            let mut map = MappedMemfd::map(&f, 0, 8192, true).expect("rw map");
+            // SAFETY: Freshly created unshared memfd, sized to 8192 bytes, sole live mapping.
+            let mut map = unsafe { MappedMemfd::map(&f, 0, 8192, true) }.expect("rw map");
             map.as_mut_slice().unwrap().fill(0x5a);
         }
+        // Partial seal (F_SEAL_WRITE without F_SEAL_SHRINK) must still be rejected.
+        // SAFETY: `f` is a valid sealable memfd owned exclusively by this test.
+        let seal_rc = unsafe { fcntl(f.as_raw_fd(), F_ADD_SEALS, F_SEAL_WRITE) };
+        assert_eq!(seal_rc, 0);
+        assert_eq!(
+            MappedMemfd::map_sealed_readonly(&f, 0, 8192)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
         seal_memfd_immutable(&f).expect("seal_memfd_immutable");
         let seals = get_memfd_seals(&f).expect("get_memfd_seals");
         assert_eq!(
@@ -1264,12 +1334,21 @@ mod tests {
             f.set_len(16384).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+        // SAFETY: Testing that the kernel rejects writable mmap on a write-sealed memfd.
+        let rw_err = unsafe { MappedMemfd::map(&f, 0, 8192, true) }
+            .err()
+            .unwrap();
+        assert_eq!(rw_err.kind(), io::ErrorKind::PermissionDenied);
+        // Mapping past EOF must be rejected before mmap to prevent SIGBUS.
         assert_eq!(
-            MappedMemfd::map(&f, 0, 8192, true).err().unwrap().kind(),
-            io::ErrorKind::PermissionDenied
+            MappedMemfd::map_sealed_readonly(&f, 0, 12288)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
         );
-        // Read-only zero-copy mmap still succeeds and reads exact preserved bytes.
-        let ro = MappedMemfd::map(&f, 0, 8192, false).expect("ro map");
+        // Safe read-only zero-copy mmap succeeds and reads exact preserved bytes.
+        let ro = MappedMemfd::map_sealed_readonly(&f, 0, 8192).expect("safe ro map");
         assert!(ro.as_slice().iter().all(|&b| b == 0x5a));
     }
 
@@ -1277,21 +1356,24 @@ mod tests {
     fn mapped_memfd_rejects_zero_oversize_and_unaligned_offsets() {
         let f = create_memfd("mmap-bounds-test").expect("memfd");
         f.set_len(8192).expect("set_len");
-        assert_eq!(
-            MappedMemfd::map(&f, 0, 0, false).err().unwrap().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            MappedMemfd::map(&f, 0, (isize::MAX as usize) + 1, false)
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            MappedMemfd::map(&f, 1, 4096, false).err().unwrap().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        // SAFETY: Each call triggers upfront bounds validation and never calls mmap.
+        let e0 = unsafe { MappedMemfd::map(&f, 0, 0, false) }.err().unwrap();
+        assert_eq!(e0.kind(), io::ErrorKind::InvalidInput);
+        // SAFETY: Upfront len > isize::MAX rejection before mmap.
+        let e1 = unsafe { MappedMemfd::map(&f, 0, (isize::MAX as usize) + 1, false) }
+            .err()
+            .unwrap();
+        assert_eq!(e1.kind(), io::ErrorKind::InvalidInput);
+        // SAFETY: Upfront unaligned offset rejection before mmap.
+        let e2 = unsafe { MappedMemfd::map(&f, 1, 4096, false) }
+            .err()
+            .unwrap();
+        assert_eq!(e2.kind(), io::ErrorKind::InvalidInput);
+        // SAFETY: Upfront offset + len overflow rejection before mmap.
+        let e3 = unsafe { MappedMemfd::map(&f, u64::MAX - 4095, 8192, false) }
+            .err()
+            .unwrap();
+        assert_eq!(e3.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
