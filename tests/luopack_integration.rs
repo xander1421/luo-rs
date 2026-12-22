@@ -1,16 +1,20 @@
 //! Contrastive, non-vacuous integration tests for `LUOPACK1` (`luo_rs::luopack`)
 //! and the `luo-stash` binary.
 
+use luo_rs::crypto::{EphemeralKeyRecord, KEY_MEMFD_LEN, shred_key_memfd};
 use luo_rs::luopack::{
-    ExtractMode, HEADER_LEN, LUOPACK_MAGIC, LuopackError, pack_dir_to_archive_path,
-    pack_dir_to_sealed_memfd, unpack_archive_path_to_dir, unpack_file_to_dir, verify_archive_bytes,
+    ExtractMode, HEADER_LEN, LUOPACK_FLAG_ENCRYPTED, LUOPACK_MAGIC, LuopackError, PackDirOptions,
+    STREAM_ENTRY_NAME, StreamPackOptions, UnpackOptions, extract_verified_stream_to_path,
+    pack_dir_to_archive_path, pack_dir_to_memfd_with_options, pack_dir_to_sealed_memfd,
+    pack_stream_to_memfd, preflight_unpack_stream, unpack_archive_path_to_dir, unpack_file_to_dir,
+    unpack_memfd_to_dir_with_options, unpack_stream_from_memfd, verify_archive_bytes,
     verify_archive_file,
 };
 use luo_rs::sha256::{Sha256, hex};
-use luo_rs::{F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE, get_memfd_seals};
+use luo_rs::{F_SEAL_EXEC, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE, get_memfd_seals};
 use std::fs::{self, Permissions};
-use std::io::Write;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::io::{Cursor, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -650,4 +654,508 @@ fn empty_directory_roundtrip_via_file_and_sealed_memfd() {
         0o700
     );
     assert_dir_empty_or_absent(&out_file);
+}
+
+#[test]
+fn pack_stream_and_unpack_stream_roundtrip_sealed_plaintext_and_empty() {
+    let tmp = TempDir::new("stream-plain");
+
+    // 1. Empty 0-byte stream roundtrip.
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    let (mut mfd_empty, key_none, s_empty) = pack_stream_to_memfd(
+        &mut empty_in,
+        "luopack1-stream-empty",
+        StreamPackOptions::default(),
+    )
+    .expect("pack empty stream");
+    assert!(key_none.is_none());
+    assert_eq!(s_empty.entry_count, 1);
+    assert_eq!(s_empty.entries[0].path, STREAM_ENTRY_NAME);
+    assert_eq!(s_empty.total_payload_len, 0);
+    let mut out_empty = Vec::new();
+    let (u_empty, written_empty) =
+        unpack_stream_from_memfd(&mut mfd_empty, &mut out_empty, false, None)
+            .expect("unpack empty stream");
+    assert_eq!(u_empty, s_empty);
+    assert_eq!(written_empty, 0);
+    assert!(out_empty.is_empty());
+
+    // 2. Multi-chunk (~600 KiB) sealed stream roundtrip + atomic file output + symlink refusal.
+    let payload = deterministic_bytes(600 * 1024 + 37, 0xCAFE_BABE);
+    let mut input = Cursor::new(payload.as_slice());
+    let (mut mfd, key_none2, summary) = pack_stream_to_memfd(
+        &mut input,
+        "luopack1-stream-sealed",
+        StreamPackOptions::default(),
+    )
+    .expect("pack sealed stream");
+    assert!(key_none2.is_none());
+    assert_eq!(summary.flags, 0);
+    assert_eq!(summary.entry_count, 1);
+    assert_eq!(summary.entries[0].path, STREAM_ENTRY_NAME);
+    assert_eq!(summary.entries[0].mode, 0o600);
+    assert_eq!(summary.total_payload_len, payload.len() as u64);
+
+    let seals = get_memfd_seals(&mfd).expect("get seals");
+    let required = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+    assert_eq!(seals & required, required);
+    assert_eq!(seals & !(required | F_SEAL_EXEC), 0);
+
+    let mut out_buf = Vec::new();
+    let (u_sum, written) =
+        unpack_stream_from_memfd(&mut mfd, &mut out_buf, false, None).expect("unpack sealed");
+    assert_eq!(u_sum, summary);
+    assert_eq!(written, payload.len() as u64);
+    assert_eq!(out_buf, payload);
+
+    // Atomic file output path & symlink refusal.
+    let out_file = tmp.path().join("criu.stream.out");
+    let pre = preflight_unpack_stream(&mut mfd, false, false).expect("preflight");
+    let n = extract_verified_stream_to_path(&mut mfd, &pre, &out_file, false, None)
+        .expect("extract to path");
+    assert_eq!(n, payload.len() as u64);
+    assert_eq!(fs::read(&out_file).unwrap(), payload);
+
+    let link_out = tmp.path().join("evil-link");
+    symlink(tmp.path().join("victim"), &link_out).unwrap();
+    let err = extract_verified_stream_to_path(&mut mfd, &pre, &link_out, false, None)
+        .expect_err("symlink output must be refused");
+    assert!(matches!(err, LuopackError::UnsafeFilesystem(_)));
+
+    // --punch-hole on a sealed memfd must be rejected cleanly.
+    let err = preflight_unpack_stream(&mut mfd, true, false)
+        .expect_err("punch-hole on sealed memfd must fail");
+    assert!(matches!(err, LuopackError::Io(_)));
+}
+
+#[test]
+fn pack_stream_ephemeral_key_aead_roundtrip_tamper_rejection_and_key_shred() {
+    // 1. Encrypted 0-byte stream roundtrip.
+    let mut empty_in = Cursor::new(Vec::<u8>::new());
+    let (mut mfd_e, kmfd_e, sum_e) = pack_stream_to_memfd(
+        &mut empty_in,
+        "luopack1-aead-empty",
+        StreamPackOptions {
+            max_bytes: None,
+            seal: true,
+            encrypt: true,
+        },
+    )
+    .expect("pack encrypted empty");
+    let kmfd_e = kmfd_e.expect("key memfd");
+    assert_eq!(sum_e.flags, LUOPACK_FLAG_ENCRYPTED);
+    let key_e = EphemeralKeyRecord::read_from_memfd(&kmfd_e).expect("read key");
+    let mut out_e = Vec::new();
+    let (_, n_e) =
+        unpack_stream_from_memfd(&mut mfd_e, &mut out_e, false, Some(&key_e)).expect("decrypt");
+    assert_eq!(n_e, 0);
+    assert!(out_e.is_empty());
+
+    // 2. Multi-chunk encrypted stream (~600 KiB -> 3 data chunks + 1 final sentinel frame).
+    let payload = deterministic_bytes(600 * 1024 + 19, 0xDEAD_BEEF);
+    let mut input = Cursor::new(payload.as_slice());
+    let (mut mfd, kmfd, summary) = pack_stream_to_memfd(
+        &mut input,
+        "luopack1-aead-stream",
+        StreamPackOptions {
+            max_bytes: None,
+            seal: false,
+            encrypt: true,
+        },
+    )
+    .expect("pack encrypted stream");
+    let kmfd = kmfd.expect("key memfd");
+    assert_eq!(kmfd.metadata().unwrap().len(), KEY_MEMFD_LEN);
+    assert_eq!(summary.flags, LUOPACK_FLAG_ENCRYPTED);
+    // Stored payload has 4 frames * 20 bytes overhead = +80 bytes.
+    assert_eq!(summary.total_payload_len, (payload.len() + 80) as u64);
+
+    // Unpacking encrypted stream WITHOUT key must fail explicitly.
+    let mut dummy = Vec::new();
+    assert!(matches!(
+        unpack_stream_from_memfd(&mut mfd, &mut dummy, false, None),
+        Err(LuopackError::InvalidManifest(_))
+    ));
+    assert!(dummy.is_empty());
+
+    // Unpacking with WRONG key must fail with ChecksumMismatch and emit ZERO bytes.
+    let wrong_key = EphemeralKeyRecord::generate().expect("wrong key");
+    assert!(matches!(
+        unpack_stream_from_memfd(&mut mfd, &mut dummy, false, Some(&wrong_key)),
+        Err(LuopackError::ChecksumMismatch { .. })
+    ));
+    assert!(dummy.is_empty());
+
+    // Valid decrypt restores exact original bytes.
+    let key_rec = EphemeralKeyRecord::read_from_memfd(&kmfd).expect("read key memfd");
+    let mut decrypted = Vec::new();
+    let (u_sum, plain_len) =
+        unpack_stream_from_memfd(&mut mfd, &mut decrypted, false, Some(&key_rec))
+            .expect("decrypt valid");
+    assert_eq!(u_sum, summary);
+    assert_eq!(plain_len, payload.len() as u64);
+    assert_eq!(decrypted, payload);
+
+    // 1-bit flip inside ciphertext in unsealed memfd -> fails ChecksumMismatch and emits ZERO bytes.
+    let flip_pos = (HEADER_LEN as u64) + summary.entry_table_len + 4 + 100;
+    mfd.seek(SeekFrom::Start(flip_pos)).unwrap();
+    let mut b = [0u8; 1];
+    std::io::Read::read_exact(&mut mfd, &mut b).unwrap();
+    b[0] ^= 0x01;
+    mfd.seek(SeekFrom::Start(flip_pos)).unwrap();
+    mfd.write_all(&b).unwrap();
+    let mut bad_out = Vec::new();
+    assert!(matches!(
+        unpack_stream_from_memfd(&mut mfd, &mut bad_out, false, Some(&key_rec)),
+        Err(LuopackError::ChecksumMismatch { .. })
+    ));
+    assert!(bad_out.is_empty());
+
+    // Shred key-memfd immediately: verify 0 allocated blocks.
+    shred_key_memfd(&kmfd).expect("shred key memfd");
+    assert_eq!(kmfd.metadata().unwrap().blocks(), 0);
+}
+
+#[test]
+fn aead_stream_rejects_forged_sha256_chunk_swap_and_truncation() {
+    use luo_rs::create_memfd;
+    use luo_rs::luopack::{LUOPACK_VERSION, STREAM_CHUNK_BYTES};
+
+    // Pack 2 full 256 KiB chunks + final sentinel frame.
+    let payload = deterministic_bytes(2 * STREAM_CHUNK_BYTES, 0x7777);
+    let mut input = Cursor::new(payload.as_slice());
+    let (mut mfd, kmfd, summary) = pack_stream_to_memfd(
+        &mut input,
+        "luopack1-aead-forge-src",
+        StreamPackOptions {
+            max_bytes: None,
+            seal: false,
+            encrypt: true,
+        },
+    )
+    .expect("pack 2-chunk encrypted stream");
+    let kmfd = kmfd.expect("key memfd");
+    let key_rec = EphemeralKeyRecord::read_from_memfd(&kmfd).expect("read key");
+
+    let payload_start = HEADER_LEN + (summary.entry_table_len as usize);
+    let mut raw = Vec::new();
+    mfd.seek(SeekFrom::Start(0)).unwrap();
+    std::io::Read::read_to_end(&mut mfd, &mut raw).unwrap();
+    let frame_size = 4 + STREAM_CHUNK_BYTES + 16;
+    let orig_payload = &raw[payload_start..];
+    assert_eq!(orig_payload.len(), 2 * frame_size + 20);
+
+    // Helper: rebuild a LUOPACK1 archive with recomputed valid SHA-256 over arbitrary payload.
+    let forge_encrypted_archive = |forged_payload: &[u8]| -> fs::File {
+        let mut ph = Sha256::new();
+        ph.update(forged_payload);
+        let psha = ph.finalize();
+        let mut tbl = Vec::new();
+        tbl.extend_from_slice(&(STREAM_ENTRY_NAME.len() as u32).to_le_bytes());
+        tbl.extend_from_slice(&0o600u32.to_le_bytes());
+        tbl.extend_from_slice(&(forged_payload.len() as u64).to_le_bytes());
+        tbl.extend_from_slice(&psha);
+        tbl.extend_from_slice(STREAM_ENTRY_NAME.as_bytes());
+
+        let mut hdr = vec![0u8; HEADER_LEN];
+        hdr[0..8].copy_from_slice(LUOPACK_MAGIC);
+        hdr[8..12].copy_from_slice(&LUOPACK_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&1u32.to_le_bytes());
+        hdr[16..20].copy_from_slice(&LUOPACK_FLAG_ENCRYPTED.to_le_bytes());
+        hdr[24..32].copy_from_slice(&(tbl.len() as u64).to_le_bytes());
+        hdr[32..40].copy_from_slice(&(forged_payload.len() as u64).to_le_bytes());
+        let mut mh = Sha256::new();
+        mh.update(&hdr[0..40]);
+        mh.update(&tbl);
+        hdr[40..72].copy_from_slice(&mh.finalize());
+
+        let mut f = create_memfd("forged-aead").expect("memfd");
+        f.write_all(&hdr).unwrap();
+        f.write_all(&tbl).unwrap();
+        f.write_all(forged_payload).unwrap();
+        f
+    };
+
+    // 1. Swap chunk 0 and chunk 1 (with recomputed SHA-256!) -> Poly1305 rejects chunk 0!
+    let mut swapped = Vec::with_capacity(orig_payload.len());
+    swapped.extend_from_slice(&orig_payload[frame_size..2 * frame_size]);
+    swapped.extend_from_slice(&orig_payload[..frame_size]);
+    swapped.extend_from_slice(&orig_payload[2 * frame_size..]);
+    let mut swapped_mfd = forge_encrypted_archive(&swapped);
+    let mut out_swapped = Vec::new();
+    assert!(matches!(
+        unpack_stream_from_memfd(&mut swapped_mfd, &mut out_swapped, false, Some(&key_rec)),
+        Err(LuopackError::ChecksumMismatch { .. })
+    ));
+    assert!(out_swapped.is_empty());
+
+    // 2. Drop the final sentinel frame (truncating after chunk 1, with recomputed SHA-256!) -> Truncated!
+    let truncated = &orig_payload[..2 * frame_size];
+    let mut trunc_mfd = forge_encrypted_archive(truncated);
+    let mut out_trunc = Vec::new();
+    assert!(matches!(
+        unpack_stream_from_memfd(&mut trunc_mfd, &mut out_trunc, false, Some(&key_rec)),
+        Err(LuopackError::Truncated { .. })
+    ));
+}
+
+#[test]
+fn pack_stream_unsealed_and_unpack_stream_punch_hole_frees_real_pages_mid_stream() {
+    // 18 MiB stream (> 2x 8 MiB hole-punch interval) proves real mid-stream page deallocation!
+    let total_size = 18 * 1024 * 1024 + 4097;
+    let payload = deterministic_bytes(total_size, 0x1122_3344);
+
+    for encrypt in [false, true] {
+        let mut input = Cursor::new(payload.as_slice());
+        let (mut mfd, kmfd, summary) = pack_stream_to_memfd(
+            &mut input,
+            "luopack1-punch-18m",
+            StreamPackOptions {
+                max_bytes: None,
+                seal: false,
+                encrypt,
+            },
+        )
+        .expect("pack 18 MiB unsealed stream");
+        let key_rec = kmfd
+            .as_ref()
+            .map(|f| EphemeralKeyRecord::read_from_memfd(f).expect("read key"));
+
+        let initial_blocks = mfd.metadata().unwrap().blocks();
+        assert!(
+            initial_blocks * 512 >= 18 * 1024 * 1024,
+            "expected >= 18 MiB resident blocks before punch-hole, got {} bytes",
+            initial_blocks * 512
+        );
+
+        // Writer wrapper that observes real kernel `st_blocks` mid-stream via a dup'd fd
+        // (purely read-only fstat) after ~10 MiB has been streamed out.
+        let stat_fd = mfd.try_clone().expect("dup for fstat");
+        struct MidStreamObserver {
+            out: Vec<u8>,
+            stat_fd: fs::File,
+            observed_mid_drop: bool,
+            initial_blocks: u64,
+        }
+        impl Write for MidStreamObserver {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.out.extend_from_slice(buf);
+                if !self.observed_mid_drop && self.out.len() >= 10 * 1024 * 1024 {
+                    let cur_blocks = self.stat_fd.metadata()?.blocks();
+                    if cur_blocks + (8 * 1024 * 1024 / 512) <= self.initial_blocks {
+                        self.observed_mid_drop = true;
+                    }
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut observer = MidStreamObserver {
+            out: Vec::with_capacity(total_size),
+            stat_fd,
+            observed_mid_drop: false,
+            initial_blocks,
+        };
+        let (u_sum, plain_len) =
+            unpack_stream_from_memfd(&mut mfd, &mut observer, true, key_rec.as_ref())
+                .expect("unpack with --punch-hole");
+        assert_eq!(u_sum, summary);
+        assert_eq!(plain_len, total_size as u64);
+        assert_eq!(observer.out, payload);
+        assert!(
+            observer.observed_mid_drop,
+            "hole-punching must free >= 8 MiB of physical memfd pages MID-STREAM (encrypt={encrypt})"
+        );
+        assert_eq!(
+            mfd.metadata().unwrap().blocks(),
+            0,
+            "all memfd blocks must be freed after punch-hole stream completes (encrypt={encrypt})"
+        );
+        if let Some(km) = kmfd {
+            shred_key_memfd(&km).expect("shred key");
+            assert_eq!(km.metadata().unwrap().blocks(), 0);
+        }
+    }
+}
+
+#[test]
+fn pack_stream_enforces_max_bytes_ceiling() {
+    // Plaintext: exact budget succeeds, +1 byte fails with LimitExceeded.
+    let exact = vec![0x42u8; 4096];
+    let mut c_ok = Cursor::new(exact.as_slice());
+    let (_, _, sum) = pack_stream_to_memfd(
+        &mut c_ok,
+        "luopack1-max-ok",
+        StreamPackOptions {
+            max_bytes: Some(4096),
+            seal: true,
+            encrypt: false,
+        },
+    )
+    .expect("exact max_bytes must succeed");
+    assert_eq!(sum.total_payload_len, 4096);
+
+    let over = vec![0x42u8; 4097];
+    let mut c_over = Cursor::new(over.as_slice());
+    assert!(matches!(
+        pack_stream_to_memfd(
+            &mut c_over,
+            "luopack1-max-over",
+            StreamPackOptions {
+                max_bytes: Some(4096),
+                seal: true,
+                encrypt: false,
+            },
+        ),
+        Err(LuopackError::LimitExceeded(_))
+    ));
+
+    // Encrypted: ceiling triggers before exceeding max_bytes.
+    let mut c_enc = Cursor::new(vec![0x77u8; 2048]);
+    assert!(matches!(
+        pack_stream_to_memfd(
+            &mut c_enc,
+            "luopack1-max-enc",
+            StreamPackOptions {
+                max_bytes: Some(1024),
+                seal: false,
+                encrypt: true,
+            },
+        ),
+        Err(LuopackError::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn pack_dir_unlink_source_unsealed_ephemeral_key_and_unpack_dir_punch_hole() {
+    let tmp = TempDir::new("dir-unlink-punch-aead");
+    let src = tmp.path().join("criu-dump");
+    fs::create_dir(&src).unwrap();
+
+    let f1 = deterministic_bytes(5 * 1024 * 1024 + 17, 0xA1);
+    let f2 = deterministic_bytes(5 * 1024 * 1024 + 31, 0xB2);
+    let f3 = Vec::new();
+    write_file_mode(&src.join("pages-1.img"), &f1, 0o600);
+    write_file_mode(&src.join("sub/pages-2.img"), &f2, 0o640);
+    write_file_mode(&src.join("empty.img"), &f3, 0o600);
+
+    let (mut mfd, kmfd, summary) = pack_dir_to_memfd_with_options(
+        &src,
+        "luopack1-dir-aead",
+        PackDirOptions {
+            seal: false,
+            unlink_source: true,
+            encrypt: true,
+        },
+    )
+    .expect("pack_dir with unlink_source + unsealed + encrypt");
+    let kmfd = kmfd.expect("key memfd");
+    assert_eq!(summary.flags, LUOPACK_FLAG_ENCRYPTED);
+    assert_eq!(summary.entry_count, 3);
+
+    // Every source regular file must have been unlinked immediately after copy!
+    assert!(!src.join("pages-1.img").exists());
+    assert!(!src.join("sub/pages-2.img").exists());
+    assert!(!src.join("empty.img").exists());
+
+    // Archive memfd must have >= 10 MiB resident before extraction.
+    assert!(mfd.metadata().unwrap().blocks() * 512 >= 10 * 1024 * 1024);
+
+    let key_rec = EphemeralKeyRecord::read_from_memfd(&kmfd).expect("read key");
+    let out_dir = tmp.path().join("restored");
+    let u_sum = unpack_memfd_to_dir_with_options(
+        &mut mfd,
+        &out_dir,
+        UnpackOptions {
+            mode: ExtractMode::PreserveClamped,
+            punch_hole: true,
+            key: Some(&key_rec),
+        },
+    )
+    .expect("unpack_dir with punch_hole + key");
+    assert_eq!(u_sum, summary);
+
+    // All backing blocks of archive memfd punched to 0!
+    assert_eq!(mfd.metadata().unwrap().blocks(), 0);
+    shred_key_memfd(&kmfd).expect("shred key memfd");
+    assert_eq!(kmfd.metadata().unwrap().blocks(), 0);
+
+    assert_eq!(fs::read(out_dir.join("pages-1.img")).unwrap(), f1);
+    assert_eq!(fs::read(out_dir.join("sub/pages-2.img")).unwrap(), f2);
+    assert_eq!(fs::read(out_dir.join("empty.img")).unwrap(), f3);
+    assert_eq!(
+        fs::metadata(out_dir.join("sub/pages-2.img"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o640
+    );
+}
+
+#[test]
+fn luo_stash_cli_rejects_incompatible_flags_and_missing_fdstore_env() {
+    let bin = env!("CARGO_BIN_EXE_luo-stash");
+    let tmp = TempDir::new("cli-guards");
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    write_file_mode(&src.join("a.bin"), b"abc", 0o600);
+
+    // 1. --punch-hole + --no-finish must be rejected up front on both unpack-dir & unpack-stream.
+    for args in [
+        vec![
+            "unpack-dir",
+            "sess",
+            tmp.path().join("out").to_str().unwrap(),
+            "--punch-hole",
+            "--no-finish",
+        ],
+        vec!["unpack-stream", "sess", "--punch-hole", "--no-finish"],
+    ] {
+        let out = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("run luo-stash");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("incompatible"),
+            "expected incompatible flag error, got: {stderr}"
+        );
+    }
+
+    // 2. pack-stream without LISTEN_FDS, --fdstore, or --hold must refuse cleanly.
+    let out = Command::new(bin)
+        .args(["pack-stream", "test-sess"])
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDS")
+        .env_remove("NOTIFY_SOCKET")
+        .env_remove("FDSTORE")
+        .output()
+        .expect("run standalone pack-stream");
+    assert!(!out.status.success());
+
+    // 3. pack-dir --fdstore / pack-stream --fdstore with NOTIFY_SOCKET set but FDSTORE unset/0 must refuse (#16).
+    for cmd_args in [
+        vec!["pack-dir", src.to_str().unwrap(), "test-sess", "--fdstore"],
+        vec!["pack-stream", "test-sess", "--fdstore"],
+    ] {
+        let out = Command::new(bin)
+            .args(&cmd_args)
+            .env_remove("LISTEN_PID")
+            .env_remove("LISTEN_FDS")
+            .env("NOTIFY_SOCKET", "/tmp/nonexistent-notify.sock")
+            .env("FDSTORE", "0")
+            .output()
+            .expect("run fdstore check");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("$FDSTORE > 0"),
+            "expected $FDSTORE check error, got: {stderr}"
+        );
+    }
 }

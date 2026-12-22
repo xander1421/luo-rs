@@ -30,8 +30,8 @@
 use luo_rs::sha256::{Sha256, hex, sha_ni_supported};
 use luo_rs::{
     F_SEAL_SHRINK, F_SEAL_WRITE, LiveUpdate, LuoSession, MappedMemfd, O_NOFOLLOW, create_memfd,
-    get_memfd_seals, sd_notify_barrier, sd_notify_fdstore, sd_notify_fdstore_remove,
-    sd_notify_ready_with_status, seal_memfd_immutable,
+    get_memfd_seals, sd_fdstore_enabled, sd_notify_barrier, sd_notify_fdstore,
+    sd_notify_fdstore_remove, sd_notify_ready_with_status, seal_memfd_immutable,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -305,20 +305,303 @@ fn split_mode_flags(rest: &[String]) -> ModeFlags<'_> {
     }
 }
 
-fn require_notify_socket() -> io::Result<()> {
+fn require_fdstore_enabled(context: &str) -> io::Result<()> {
     match std::env::var("NOTIFY_SOCKET") {
-        Ok(v) if !v.is_empty() => Ok(()),
-        _ => Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "NOTIFY_SOCKET unset under systemd-daemon (ensure Type=notify and NotifyAccess=main)",
-        )),
+        Ok(v) if !v.is_empty() => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!(
+                    "{context} requires NOTIFY_SOCKET (ensure Type=notify and NotifyAccess=main)"
+                ),
+            ));
+        }
     }
+    if !sd_fdstore_enabled() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{context} requires systemd FDSTORE enabled ($FDSTORE > 0 via FileDescriptorStoreMax=); pass --hold for standalone mode"
+            ),
+        ));
+    }
+    Ok(())
 }
 
-fn hold_forever(sess: LuoSession, _mfd: File, _pci: Vec<File>) -> ! {
+/// Push `sess` to systemd FDSTORE and confirm via `BARRIER=1` only when `$NOTIFY_SOCKET`
+/// and `$FDSTORE > 0` are both advertised. Returns `Ok(true)` ONLY after both `FDSTORE=1`
+/// and `BARRIER=1` succeed.
+fn push_fdstore_confirmed(fd_name: &str, sess: &LuoSession) -> io::Result<bool> {
+    if !sd_fdstore_enabled() {
+        return Ok(false);
+    }
+    if !sd_notify_fdstore(fd_name, sess)? {
+        return Ok(false);
+    }
+    if !sd_notify_barrier(BARRIER_TIMEOUT)? {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn hold_forever(sess: LuoSession, _mfd: Option<File>, _pci: Vec<File>) -> ! {
     let _keep = (sess, _mfd, _pci);
     loop {
         std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// Guard an incoming retrieved session on verification/retrieval error so standalone mode
+/// never silently closes (and therefore finishes/destroys) the preserved cache.
+fn protect_incoming_on_error(
+    sess: LuoSession,
+    mfd: Option<File>,
+    session_name: &str,
+    externally_owned: bool,
+    hold: bool,
+    err: io::Error,
+) -> io::Error {
+    if externally_owned {
+        // PID 1 still holds its FDSTORE reference; do NOT call finish() or FDSTOREREMOVE.
+        eprintln!(
+            "LUO-RS WARNING: incoming session '{session_name}' check failed ({err}); leaving inherited FDSTORE session untouched"
+        );
+        return err;
+    }
+    match push_fdstore_confirmed(session_name, &sess) {
+        Ok(true) => {
+            eprintln!(
+                "LUO-RS WARNING: incoming session '{session_name}' check failed ({err}); pushed session to systemd FDSTORE instead of closing/finishing it"
+            );
+            return err;
+        }
+        Ok(false) => {}
+        Err(push_err) => {
+            eprintln!(
+                "LUO-RS WARNING: failed to push incoming session '{session_name}' to FDSTORE after error ({push_err})"
+            );
+        }
+    }
+    if hold {
+        eprintln!(
+            "LUO-RS ERROR: incoming session '{session_name}' check failed ({err}); holding session open (--hold) so preserved cache is not destroyed"
+        );
+        let _ = io::stderr().flush();
+        hold_forever(sess, mfd, Vec::new());
+    }
+    eprintln!(
+        "LUO-RS WARNING: incoming session '{session_name}' check failed ({err}) without FDSTORE or --hold; exiting will close and finish the session"
+    );
+    err
+}
+
+trait DaemonOps {
+    type Session;
+
+    fn session_name(&self, sess: &Self::Session) -> io::Result<String>;
+    fn retrieve_memfd(&self, sess: &Self::Session, token: u64) -> io::Result<File>;
+    fn preserve_memfd(&self, sess: &Self::Session, file: &File, token: u64) -> io::Result<()>;
+    fn finish_session(&self, sess: &Self::Session) -> io::Result<()>;
+    fn create_fresh_session(&mut self, kernel_name: &str) -> io::Result<Self::Session>;
+    fn fdstore_remove(&mut self, fd_name: &str) -> io::Result<()>;
+    fn fdstore_push(&mut self, fd_name: &str, sess: &Self::Session) -> io::Result<()>;
+    fn barrier(&mut self) -> io::Result<()>;
+    fn notify_ready(&mut self, status: &str) -> io::Result<()>;
+}
+
+struct RealDaemonOps;
+
+impl DaemonOps for RealDaemonOps {
+    type Session = LuoSession;
+
+    fn session_name(&self, sess: &Self::Session) -> io::Result<String> {
+        sess.name()
+    }
+
+    fn retrieve_memfd(&self, sess: &Self::Session, token: u64) -> io::Result<File> {
+        sess.retrieve_fd(token).map(File::from)
+    }
+
+    fn preserve_memfd(&self, sess: &Self::Session, file: &File, token: u64) -> io::Result<()> {
+        sess.preserve_fd(file, token)
+    }
+
+    fn finish_session(&self, sess: &Self::Session) -> io::Result<()> {
+        sess.finish()
+    }
+
+    fn create_fresh_session(&mut self, kernel_name: &str) -> io::Result<Self::Session> {
+        let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))
+            .map_err(|e| io::Error::new(e.kind(), format!("open /dev/liveupdate: {e}")))?;
+        luo.create_session_with_retry(kernel_name, 100, Duration::from_millis(10))
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("re-create outgoing session '{kernel_name}': {e}"),
+                )
+            })
+    }
+
+    fn fdstore_remove(&mut self, fd_name: &str) -> io::Result<()> {
+        if !sd_notify_fdstore_remove(fd_name)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "NOTIFY_SOCKET unavailable while removing finished session from FDSTORE",
+            ));
+        }
+        Ok(())
+    }
+
+    fn fdstore_push(&mut self, fd_name: &str, sess: &Self::Session) -> io::Result<()> {
+        if !sd_notify_fdstore(fd_name, sess)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "NOTIFY_SOCKET unavailable while pushing outgoing session to FDSTORE",
+            ));
+        }
+        Ok(())
+    }
+
+    fn barrier(&mut self) -> io::Result<()> {
+        if !sd_notify_barrier(BARRIER_TIMEOUT)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "NOTIFY_SOCKET unavailable during BARRIER=1 synchronization",
+            ));
+        }
+        Ok(())
+    }
+
+    fn notify_ready(&mut self, status: &str) -> io::Result<()> {
+        if !sd_notify_ready_with_status(status)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "NOTIFY_SOCKET unavailable while signaling READY=1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn run_systemd_daemon_cycle<O: DaemonOps>(
+    ops: &mut O,
+    sess: O::Session,
+    session_name: &str,
+    size_mib: u64,
+    total_bytes: u64,
+) -> io::Result<(O::Session, File)> {
+    let kernel_name = ops.session_name(&sess)?;
+    match ops.retrieve_memfd(&sess, TOKEN_WARM_MEMFD) {
+        Ok(mut mfd) => {
+            let digest = verify_memfd(&mut mfd, total_bytes)?;
+            println!(
+                "LUO-RS: WARM RESTORE session='{kernel_name}' size={size_mib}MiB sha256={}",
+                hex(&digest)
+            );
+            ops.finish_session(&sess)?;
+            drop(sess);
+
+            ops.fdstore_remove(session_name)?;
+            ops.barrier()?;
+
+            // Create a fresh outgoing session for the next Live Update cycle,
+            // then release exclusive /dev/liveupdate immediately before sleeping.
+            let out_sess = ops.create_fresh_session(&kernel_name)?;
+            ops.preserve_memfd(&out_sess, &mfd, TOKEN_WARM_MEMFD)?;
+            ops.fdstore_push(session_name, &out_sess)?;
+            ops.barrier()?;
+
+            let digest_hex = hex(&digest);
+            let status = format!(
+                "LUO warm-restored {size_mib}MiB sha256={}.. (re-armed)",
+                &digest_hex[..16]
+            );
+            ops.notify_ready(&status)?;
+            println!("LUO-RS: re-armed fresh outgoing session='{kernel_name}'");
+            Ok((out_sess, mfd))
+        }
+        Err(retrieve_err) if retrieve_err.raw_os_error() == Some(ENOENT) => {
+            // Incoming session has no preserved TOKEN_WARM_MEMFD (e.g., empty incoming
+            // session or crash between `finish()` and `FDSTOREREMOVE`). Warn loudly,
+            // finish cleanly, drop stale FDSTORE entry + barrier, and recover via cold start
+            // so `FileDescriptorStorePreserve=yes` never wedges the unit in a failure loop.
+            eprintln!(
+                "LUO-RS WARNING: incoming session '{kernel_name}' returned ENOENT on RETRIEVE_FD(0x{TOKEN_WARM_MEMFD:x}) (empty session or crash before FDSTOREREMOVE); recovering via cold start"
+            );
+            let _ = ops.finish_session(&sess);
+            drop(sess);
+
+            ops.fdstore_remove(session_name)?;
+            ops.barrier()?;
+
+            let mut mfd = create_memfd("luo-rs-warmcache")?;
+            let digest = populate_memfd(&mut mfd, total_bytes)?;
+            seal_memfd_immutable(&mfd)?;
+            let out_sess = ops.create_fresh_session(&kernel_name)?;
+            ops.preserve_memfd(&out_sess, &mfd, TOKEN_WARM_MEMFD)?;
+            ops.fdstore_push(session_name, &out_sess)?;
+            ops.barrier()?;
+
+            let digest_hex = hex(&digest);
+            let status = format!(
+                "LUO cold-recovered (ENOENT) {size_mib}MiB sha256={}..",
+                &digest_hex[..16]
+            );
+            ops.notify_ready(&status)?;
+            println!(
+                "LUO-RS: COLD RECOVER (ENOENT) session='{kernel_name}' size={size_mib}MiB sha256={digest_hex}"
+            );
+            Ok((out_sess, mfd))
+        }
+        Err(retrieve_err) if retrieve_err.raw_os_error() == Some(EINVAL) => {
+            // `LIVEUPDATE_SESSION_RETRIEVE_FD` returns `EINVAL` on an outgoing session
+            // (kernel/liveupdate/luo_session.c:427) — NEVER `ENOENT` (which only
+            // occurs on an incoming session missing TOKEN_WARM_MEMFD).
+            let mut mfd = create_memfd("luo-rs-warmcache")?;
+            let digest = populate_memfd(&mut mfd, total_bytes)?;
+            seal_memfd_immutable(&mfd)?;
+            let active_sess = match ops.preserve_memfd(&sess, &mfd, TOKEN_WARM_MEMFD) {
+                Ok(()) => sess,
+                Err(e) if e.raw_os_error() == Some(EEXIST) => {
+                    // Same-kernel restart received an already-armed outgoing session
+                    // from FileDescriptorStorePreserve=yes. Replace it cleanly after
+                    // asking PID 1 to drop the old FDSTORE reference and synchronizing.
+                    drop(sess);
+                    ops.fdstore_remove(session_name)?;
+                    ops.barrier()?;
+                    let fresh = ops.create_fresh_session(&kernel_name)?;
+                    ops.preserve_memfd(&fresh, &mfd, TOKEN_WARM_MEMFD)?;
+                    ops.fdstore_push(session_name, &fresh)?;
+                    ops.barrier()?;
+                    fresh
+                }
+                Err(e) if e.raw_os_error() == Some(EINVAL) => {
+                    // `PRESERVE_FD` returning `EINVAL` proves `sess` was NOT an
+                    // outgoing session; propagate the original `retrieve_fd` error.
+                    return Err(io::Error::new(
+                        retrieve_err.kind(),
+                        format!(
+                            "retrieve_fd(0x{TOKEN_WARM_MEMFD:x}) failed on incoming session: {retrieve_err}"
+                        ),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            let digest_hex = hex(&digest);
+            let status = format!(
+                "LUO cold-armed {size_mib}MiB sha256={}.. (session={kernel_name})",
+                &digest_hex[..16]
+            );
+            ops.notify_ready(&status)?;
+            println!(
+                "LUO-RS: COLD POPULATE+ARM session='{kernel_name}' size={size_mib}MiB sha256={digest_hex}"
+            );
+            Ok((active_sess, mfd))
+        }
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("retrieve_fd(0x{TOKEN_WARM_MEMFD:x}) failed unexpectedly: {e}"),
+        )),
     }
 }
 
@@ -346,7 +629,22 @@ fn run() -> io::Result<()> {
     match cmd {
         "preserve" => {
             let flags = split_mode_flags(&args[4..]);
-            let (sess, source, externally_owned) = acquire_session(session_name, false)?;
+            // SAFETY: Single-threaded CLI startup; no other code in this process claims or closes
+            // inherited `LISTEN_FDS` descriptors.
+            let inherited = unsafe { LuoSession::from_systemd(session_name)? };
+            let externally_owned = inherited.is_some();
+            if !externally_owned && !flags.hold && !sd_fdstore_enabled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "standalone preserve without LISTEN_FDS requires systemd FDSTORE ($NOTIFY_SOCKET + $FDSTORE > 0) or --hold; checked before creating session",
+                ));
+            }
+            let (sess, source) = if let Some(sess) = inherited {
+                (sess, "systemd-LISTEN_FDS")
+            } else {
+                let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))?;
+                (luo.create_session(session_name)?, "/dev/liveupdate")
+            };
             let kernel_name = sess.name()?;
             let mut mfd = create_memfd("luo-rs-warmcache")?;
             let digest = populate_memfd(&mut mfd, total_bytes)?;
@@ -364,21 +662,19 @@ fn run() -> io::Result<()> {
                 println!("LUO-RS: preserved PCI device {pci_path} (token=0x{token:x})");
                 pci_kept.push(pf);
             }
-            let stored = if !externally_owned && !flags.hold {
-                sd_notify_fdstore(session_name, &sess)?
+            let (stored, barrier_ok) = if !externally_owned && !flags.hold {
+                let confirmed = push_fdstore_confirmed(session_name, &sess)?;
+                if !confirmed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "FDSTORE handoff + BARRIER=1 could not be confirmed; pass --hold or enable FileDescriptorStoreMax=",
+                    ));
+                }
+                (true, true)
+            } else if externally_owned && flags.barrier {
+                (false, sd_notify_barrier(BARRIER_TIMEOUT)?)
             } else {
-                false
-            };
-            if !externally_owned && !stored && !flags.hold {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "standalone preserve would close the sole session FD and unpreserve all files on exit; pass --hold or run with LISTEN_FDS / NOTIFY_SOCKET",
-                ));
-            }
-            let barrier_ok = if stored && flags.barrier {
-                sd_notify_barrier(BARRIER_TIMEOUT)?
-            } else {
-                false
+                (false, false)
             };
             println!(
                 "\nLUO-RS: PRESERVED session='{kernel_name}' via={source} fdstore={stored} barrier={barrier_ok} hold={} size={size_mib}MiB sha256={}",
@@ -387,32 +683,79 @@ fn run() -> io::Result<()> {
             );
             let _ = io::stdout().flush();
             if flags.hold {
-                hold_forever(sess, mfd, pci_kept);
-            }
-            if stored && !barrier_ok {
-                std::thread::sleep(Duration::from_millis(50));
+                hold_forever(sess, Some(mfd), pci_kept);
             }
             Ok(())
         }
         "retrieve" => {
-            if args.len() > 5 {
+            let flags = split_mode_flags(&args[4..]);
+            if flags.paths.len() > 1 {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
             }
-            let pci_count = parse_pci_count(args.get(4))?;
-            let (sess, source, _) = acquire_session(session_name, true)?;
-            let kernel_name = sess.name()?;
+            let pci_arg = flags.paths.first().map(|s| (*s).to_string());
+            let pci_count = parse_pci_count(pci_arg.as_ref())?;
+            let (sess, source, externally_owned) = acquire_session(session_name, true)?;
+            let kernel_name = match sess.name() {
+                Ok(n) => n,
+                Err(e) => {
+                    return Err(protect_incoming_on_error(
+                        sess,
+                        None,
+                        session_name,
+                        externally_owned,
+                        flags.hold,
+                        e,
+                    ));
+                }
+            };
             for idx in 0..pci_count {
                 let token = TOKEN_PCI_DEV + idx as u64;
-                let pci_fd = sess.retrieve_fd(token)?;
+                let pci_fd = match sess.retrieve_fd(token) {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        return Err(protect_incoming_on_error(
+                            sess,
+                            None,
+                            session_name,
+                            externally_owned,
+                            flags.hold,
+                            e,
+                        ));
+                    }
+                };
                 println!(
                     "LUO-RS: retrieved PCI device #{idx} fd={} (token=0x{token:x})",
                     std::os::fd::AsRawFd::as_raw_fd(&pci_fd)
                 );
                 drop(pci_fd);
             }
-            let owned = sess.retrieve_fd(TOKEN_WARM_MEMFD)?;
+            let owned = match sess.retrieve_fd(TOKEN_WARM_MEMFD) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    return Err(protect_incoming_on_error(
+                        sess,
+                        None,
+                        session_name,
+                        externally_owned,
+                        flags.hold,
+                        e,
+                    ));
+                }
+            };
             let mut mfd = File::from(owned);
-            let digest = verify_memfd(&mut mfd, total_bytes)?;
+            let digest = match verify_memfd(&mut mfd, total_bytes) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Err(protect_incoming_on_error(
+                        sess,
+                        Some(mfd),
+                        session_name,
+                        externally_owned,
+                        flags.hold,
+                        e,
+                    ));
+                }
+            };
             drop(mfd);
             sess.finish()?;
             std::thread::sleep(Duration::from_millis(30));
@@ -426,39 +769,79 @@ fn run() -> io::Result<()> {
         }
         "rearm" => {
             let flags = split_mode_flags(&args[4..]);
-            if !flags.hold
-                && std::env::var("NOTIFY_SOCKET")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .is_none()
-            {
+            if !flags.hold && !sd_fdstore_enabled() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
-                    "rearm requires NOTIFY_SOCKET (FDSTORE=1) or --hold; checked before opening incoming session",
+                    "rearm requires systemd FDSTORE ($NOTIFY_SOCKET + $FDSTORE > 0) or --hold; checked before opening incoming session",
                 ));
             }
             let (sess, source, externally_owned) = acquire_session(session_name, true)?;
-            let kernel_name = sess.name()?;
+            let kernel_name = match sess.name() {
+                Ok(n) => n,
+                Err(e) => {
+                    return Err(protect_incoming_on_error(
+                        sess,
+                        None,
+                        session_name,
+                        externally_owned,
+                        flags.hold,
+                        e,
+                    ));
+                }
+            };
             for idx in 0..flags.paths.len() {
                 let token = TOKEN_PCI_DEV + idx as u64;
-                let pci_fd = sess.retrieve_fd(token)?;
+                let pci_fd = match sess.retrieve_fd(token) {
+                    Ok(fd) => fd,
+                    Err(e) => {
+                        return Err(protect_incoming_on_error(
+                            sess,
+                            None,
+                            session_name,
+                            externally_owned,
+                            flags.hold,
+                            e,
+                        ));
+                    }
+                };
                 println!(
                     "LUO-RS: retrieved incoming PCI device #{idx} fd={} (token=0x{token:x})",
                     std::os::fd::AsRawFd::as_raw_fd(&pci_fd)
                 );
                 drop(pci_fd);
             }
-            let owned = sess.retrieve_fd(TOKEN_WARM_MEMFD)?;
+            let owned = match sess.retrieve_fd(TOKEN_WARM_MEMFD) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    return Err(protect_incoming_on_error(
+                        sess,
+                        None,
+                        session_name,
+                        externally_owned,
+                        flags.hold,
+                        e,
+                    ));
+                }
+            };
             let mut mfd = File::from(owned);
-            let digest = verify_memfd(&mut mfd, total_bytes)?;
+            let digest = match verify_memfd(&mut mfd, total_bytes) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Err(protect_incoming_on_error(
+                        sess,
+                        Some(mfd),
+                        session_name,
+                        externally_owned,
+                        flags.hold,
+                        e,
+                    ));
+                }
+            };
             sess.finish()?;
             drop(sess);
 
-            if externally_owned {
-                let _ = sd_notify_fdstore_remove(session_name)?;
-                if flags.barrier {
-                    let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
-                }
+            if externally_owned && sd_notify_fdstore_remove(session_name)? {
+                let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
             }
 
             // Incoming session is finished & closed; create a fresh OUTGOING session
@@ -489,19 +872,14 @@ fn run() -> io::Result<()> {
                 println!("LUO-RS: re-preserved PCI device {pci_path} (token=0x{token:x})");
                 pci_kept.push(pf);
             }
-            let stored = sd_notify_fdstore(session_name, &out_sess)?;
+            let stored = push_fdstore_confirmed(session_name, &out_sess)?;
             if !stored && !flags.hold {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
-                    "rearm requires NOTIFY_SOCKET (FDSTORE=1) or --hold; refusing to drop newly created outgoing session",
+                    "rearm FDSTORE handoff + BARRIER=1 could not be confirmed; refusing to drop outgoing session without --hold",
                 ));
             }
-            let barrier_ok = if stored && flags.barrier {
-                sd_notify_barrier(BARRIER_TIMEOUT)?
-            } else {
-                false
-            };
-            std::thread::sleep(Duration::from_millis(30));
+            let barrier_ok = stored;
             println!(
                 "\nLUO-RS: REARMED session='{kernel_name}' via={source} fdstore={stored} barrier={barrier_ok} hold={} size={size_mib}MiB sha256={}",
                 flags.hold,
@@ -509,15 +887,12 @@ fn run() -> io::Result<()> {
             );
             let _ = io::stdout().flush();
             if flags.hold {
-                hold_forever(out_sess, mfd, pci_kept);
-            }
-            if stored && !barrier_ok {
-                std::thread::sleep(Duration::from_millis(50));
+                hold_forever(out_sess, Some(mfd), pci_kept);
             }
             Ok(())
         }
         "systemd-daemon" => {
-            require_notify_socket()?;
+            require_fdstore_enabled("systemd-daemon")?;
             // SAFETY: Single-threaded daemon startup; no other code claims or closes
             // inherited `LISTEN_FDS` descriptors.
             let sess = unsafe { LuoSession::from_systemd(session_name)? }.ok_or_else(|| {
@@ -526,206 +901,10 @@ fn run() -> io::Result<()> {
                     format!("no systemd LUOSession named '{session_name}' in LISTEN_FDS"),
                 )
             })?;
-            let kernel_name = sess.name()?;
-            match sess.retrieve_fd(TOKEN_WARM_MEMFD) {
-                Ok(owned) => {
-                    let mut mfd = File::from(owned);
-                    let digest = verify_memfd(&mut mfd, total_bytes)?;
-                    println!(
-                        "LUO-RS: WARM RESTORE session='{kernel_name}' size={size_mib}MiB sha256={}",
-                        hex(&digest)
-                    );
-                    sess.finish()?;
-                    drop(sess);
-
-                    if !sd_notify_fdstore_remove(session_name)? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            "NOTIFY_SOCKET unavailable while removing finished incoming session",
-                        ));
-                    }
-                    let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
-
-                    // Create a fresh outgoing session for the next Live Update cycle,
-                    // then release exclusive /dev/liveupdate immediately before sleeping.
-                    let out_sess = {
-                        let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))
-                            .map_err(|e| {
-                                io::Error::new(e.kind(), format!("open /dev/liveupdate: {e}"))
-                            })?;
-                        luo.create_session_with_retry(&kernel_name, 100, Duration::from_millis(10))
-                            .map_err(|e| {
-                                io::Error::new(
-                                    e.kind(),
-                                    format!("re-create outgoing session '{kernel_name}': {e}"),
-                                )
-                            })?
-                    };
-                    out_sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
-                    if !sd_notify_fdstore(session_name, &out_sess)? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            "NOTIFY_SOCKET unavailable while pushing fresh outgoing session to FDSTORE",
-                        ));
-                    }
-                    let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
-                    let digest_hex = hex(&digest);
-                    let status = format!(
-                        "LUO warm-restored {size_mib}MiB sha256={}.. (re-armed)",
-                        &digest_hex[..16]
-                    );
-                    if !sd_notify_ready_with_status(&status)? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            "NOTIFY_SOCKET unavailable while signaling READY=1",
-                        ));
-                    }
-                    println!("LUO-RS: re-armed fresh outgoing session='{kernel_name}'");
-                    hold_forever(out_sess, mfd, Vec::new());
-                }
-                Err(retrieve_err) if retrieve_err.raw_os_error() == Some(ENOENT) => {
-                    // Incoming session has no preserved TOKEN_WARM_MEMFD (e.g., empty incoming
-                    // session or crash between `finish()` and `FDSTOREREMOVE`). Finish it cleanly,
-                    // ask PID 1 to drop the stale FDSTORE entry, and re-arm as a cold start so
-                    // `FileDescriptorStorePreserve=yes` never wedges the unit in a failure loop.
-                    let _ = sess.finish();
-                    drop(sess);
-                    if !sd_notify_fdstore_remove(session_name)? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            "NOTIFY_SOCKET unavailable while removing empty incoming session",
-                        ));
-                    }
-                    let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
-                    let mut mfd = create_memfd("luo-rs-warmcache")?;
-                    let digest = populate_memfd(&mut mfd, total_bytes)?;
-                    seal_memfd_immutable(&mfd)?;
-                    let out_sess = {
-                        let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))
-                            .map_err(|e| {
-                                io::Error::new(e.kind(), format!("open /dev/liveupdate: {e}"))
-                            })?;
-                        luo.create_session_with_retry(&kernel_name, 100, Duration::from_millis(10))
-                            .map_err(|e| {
-                                io::Error::new(
-                                    e.kind(),
-                                    format!(
-                                        "re-create outgoing session '{kernel_name}' after ENOENT: {e}"
-                                    ),
-                                )
-                            })?
-                    };
-                    out_sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
-                    if !sd_notify_fdstore(session_name, &out_sess)? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            "NOTIFY_SOCKET unavailable while pushing replacement session to FDSTORE",
-                        ));
-                    }
-                    let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
-                    let digest_hex = hex(&digest);
-                    let status = format!(
-                        "LUO cold-recovered (ENOENT) {size_mib}MiB sha256={}..",
-                        &digest_hex[..16]
-                    );
-                    if !sd_notify_ready_with_status(&status)? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            "NOTIFY_SOCKET unavailable while signaling READY=1 after ENOENT recovery",
-                        ));
-                    }
-                    println!(
-                        "LUO-RS: COLD RECOVER (ENOENT) session='{kernel_name}' size={size_mib}MiB sha256={digest_hex}"
-                    );
-                    hold_forever(out_sess, mfd, Vec::new());
-                }
-                Err(retrieve_err) if retrieve_err.raw_os_error() == Some(EINVAL) => {
-                    // `LIVEUPDATE_SESSION_RETRIEVE_FD` returns `EINVAL` on an outgoing session
-                    // (kernel/liveupdate/luo_session.c:427) — NEVER `ENOENT` (which only
-                    // occurs on an incoming session missing TOKEN_WARM_MEMFD).
-                    let mut mfd = create_memfd("luo-rs-warmcache")?;
-                    let digest = populate_memfd(&mut mfd, total_bytes)?;
-                    seal_memfd_immutable(&mfd)?;
-                    let active_sess = match sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD) {
-                        Ok(()) => sess,
-                        Err(e) if e.raw_os_error() == Some(EEXIST) => {
-                            // Same-kernel restart received an already-armed outgoing session
-                            // from FileDescriptorStorePreserve=yes. Replace it cleanly after
-                            // asking PID 1 to drop the old FDSTORE reference and synchronizing.
-                            drop(sess);
-                            if !sd_notify_fdstore_remove(session_name)? {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::NotConnected,
-                                    "NOTIFY_SOCKET unavailable during same-kernel restart recovery",
-                                ));
-                            }
-                            let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
-                            let fresh = {
-                                let luo =
-                                    LiveUpdate::open_with_retry(20, Duration::from_millis(50))
-                                        .map_err(|e| {
-                                            io::Error::new(
-                                                e.kind(),
-                                                format!("open /dev/liveupdate on restart: {e}"),
-                                            )
-                                        })?;
-                                luo.create_session_with_retry(
-                                    &kernel_name,
-                                    100,
-                                    Duration::from_millis(10),
-                                )
-                                .map_err(|e| {
-                                    io::Error::new(
-                                        e.kind(),
-                                        format!(
-                                            "recreate session '{kernel_name}' after FDSTOREREMOVE: {e}"
-                                        ),
-                                    )
-                                })?
-                            };
-                            fresh.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
-                            if !sd_notify_fdstore(session_name, &fresh)? {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::NotConnected,
-                                    "NOTIFY_SOCKET unavailable while storing replacement session",
-                                ));
-                            }
-                            let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
-                            fresh
-                        }
-                        Err(e) if e.raw_os_error() == Some(EINVAL) => {
-                            // `PRESERVE_FD` returning `EINVAL` proves `sess` was NOT an
-                            // outgoing session; propagate the original `retrieve_fd` error.
-                            return Err(io::Error::new(
-                                retrieve_err.kind(),
-                                format!(
-                                    "retrieve_fd(0x{TOKEN_WARM_MEMFD:x}) failed on incoming session: {retrieve_err}"
-                                ),
-                            ));
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    let digest_hex = hex(&digest);
-                    let status = format!(
-                        "LUO cold-armed {size_mib}MiB sha256={}.. (session={kernel_name})",
-                        &digest_hex[..16]
-                    );
-                    if !sd_notify_ready_with_status(&status)? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            "NOTIFY_SOCKET unavailable while signaling READY=1 on cold start",
-                        ));
-                    }
-                    println!(
-                        "LUO-RS: COLD POPULATE+ARM session='{kernel_name}' size={size_mib}MiB sha256={digest_hex}"
-                    );
-                    hold_forever(active_sess, mfd, Vec::new());
-                }
-                Err(e) => Err(io::Error::new(
-                    e.kind(),
-                    format!("retrieve_fd(0x{TOKEN_WARM_MEMFD:x}) failed unexpectedly: {e}"),
-                )),
-            }
+            let mut ops = RealDaemonOps;
+            let (active_sess, mfd) =
+                run_systemd_daemon_cycle(&mut ops, sess, session_name, size_mib, total_bytes)?;
+            hold_forever(active_sess, Some(mfd), Vec::new());
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -838,6 +1017,225 @@ mod tests {
         assert_eq!(
             verify_memfd(&mut fast, size).expect("sealed verify"),
             expected
+        );
+    }
+
+    #[derive(Debug)]
+    struct TestSession {
+        id: u32,
+        name: String,
+    }
+
+    struct RecordingDaemonOps {
+        retrieve_result: std::cell::RefCell<Option<io::Result<File>>>,
+        first_preserve_err: std::cell::Cell<Option<i32>>,
+        events: std::cell::RefCell<Vec<String>>,
+        next_id: u32,
+    }
+
+    impl RecordingDaemonOps {
+        fn new(retrieve_result: io::Result<File>, first_preserve_err: Option<i32>) -> Self {
+            Self {
+                retrieve_result: std::cell::RefCell::new(Some(retrieve_result)),
+                first_preserve_err: std::cell::Cell::new(first_preserve_err),
+                events: std::cell::RefCell::new(Vec::new()),
+                next_id: 2,
+            }
+        }
+    }
+
+    impl DaemonOps for RecordingDaemonOps {
+        type Session = TestSession;
+
+        fn session_name(&self, sess: &Self::Session) -> io::Result<String> {
+            Ok(sess.name.clone())
+        }
+
+        fn retrieve_memfd(&self, sess: &Self::Session, token: u64) -> io::Result<File> {
+            self.events
+                .borrow_mut()
+                .push(format!("retrieve:{}:0x{token:x}", sess.id));
+            self.retrieve_result
+                .borrow_mut()
+                .take()
+                .expect("retrieve called once")
+        }
+
+        fn preserve_memfd(&self, sess: &Self::Session, _file: &File, token: u64) -> io::Result<()> {
+            self.events
+                .borrow_mut()
+                .push(format!("preserve:{}:0x{token:x}", sess.id));
+            if let Some(errno) = self.first_preserve_err.take() {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            Ok(())
+        }
+
+        fn finish_session(&self, sess: &Self::Session) -> io::Result<()> {
+            self.events.borrow_mut().push(format!("finish:{}", sess.id));
+            Ok(())
+        }
+
+        fn create_fresh_session(&mut self, kernel_name: &str) -> io::Result<Self::Session> {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.events
+                .borrow_mut()
+                .push(format!("create:{id}:{kernel_name}"));
+            Ok(TestSession {
+                id,
+                name: kernel_name.to_string(),
+            })
+        }
+
+        fn fdstore_remove(&mut self, fd_name: &str) -> io::Result<()> {
+            self.events
+                .borrow_mut()
+                .push(format!("fdstore_remove:{fd_name}"));
+            Ok(())
+        }
+
+        fn fdstore_push(&mut self, fd_name: &str, sess: &Self::Session) -> io::Result<()> {
+            self.events
+                .borrow_mut()
+                .push(format!("fdstore_push:{}:{}", sess.id, fd_name));
+            Ok(())
+        }
+
+        fn barrier(&mut self) -> io::Result<()> {
+            self.events.borrow_mut().push("barrier".to_string());
+            Ok(())
+        }
+
+        fn notify_ready(&mut self, status: &str) -> io::Result<()> {
+            self.events.borrow_mut().push(format!("ready:{status}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn systemd_daemon_enoent_branch_recovers_via_cold_start_in_exact_order() {
+        let mut ops = RecordingDaemonOps::new(Err(io::Error::from_raw_os_error(ENOENT)), None);
+        let init_sess = TestSession {
+            id: 1,
+            name: "warm-cache".to_string(),
+        };
+        let (out_sess, mut mfd) =
+            run_systemd_daemon_cycle(&mut ops, init_sess, "warm-cache", 1, 1024 * 1024)
+                .expect("ENOENT cold recovery must succeed");
+        assert_eq!(out_sess.id, 2);
+        // Real kernel memfd populated, sealed, and passes full verification.
+        verify_memfd(&mut mfd, 1024 * 1024).expect("recovered memfd must verify");
+
+        let ev = ops.events.borrow();
+        assert_eq!(
+            &ev[..8],
+            &[
+                format!("retrieve:1:0x{TOKEN_WARM_MEMFD:x}"),
+                "finish:1".to_string(),
+                "fdstore_remove:warm-cache".to_string(),
+                "barrier".to_string(),
+                "create:2:warm-cache".to_string(),
+                format!("preserve:2:0x{TOKEN_WARM_MEMFD:x}"),
+                "fdstore_push:2:warm-cache".to_string(),
+                "barrier".to_string(),
+            ]
+        );
+        assert!(ev[8].starts_with("ready:LUO cold-recovered (ENOENT) 1MiB "));
+    }
+
+    #[test]
+    fn systemd_daemon_einval_cold_arm_and_eexist_restart_recovery() {
+        // 1. Cold start: RETRIEVE_FD -> EINVAL, PRESERVE_FD -> Ok.
+        let mut ops_cold = RecordingDaemonOps::new(Err(io::Error::from_raw_os_error(EINVAL)), None);
+        let (sess_cold, mut mfd_cold) = run_systemd_daemon_cycle(
+            &mut ops_cold,
+            TestSession {
+                id: 1,
+                name: "warm-cache".into(),
+            },
+            "warm-cache",
+            1,
+            1024 * 1024,
+        )
+        .expect("cold start");
+        assert_eq!(sess_cold.id, 1);
+        verify_memfd(&mut mfd_cold, 1024 * 1024).expect("cold memfd verifies");
+
+        // 2. Same-kernel restart: RETRIEVE_FD -> EINVAL, PRESERVE_FD -> EEXIST -> replace.
+        let mut ops_restart =
+            RecordingDaemonOps::new(Err(io::Error::from_raw_os_error(EINVAL)), Some(EEXIST));
+        let (sess_re, mut mfd_re) = run_systemd_daemon_cycle(
+            &mut ops_restart,
+            TestSession {
+                id: 1,
+                name: "warm-cache".into(),
+            },
+            "warm-cache",
+            1,
+            1024 * 1024,
+        )
+        .expect("same-kernel EEXIST restart recovery");
+        assert_eq!(sess_re.id, 2);
+        verify_memfd(&mut mfd_re, 1024 * 1024).expect("restarted memfd verifies");
+        let ev = ops_restart.events.borrow();
+        assert_eq!(
+            &ev[..7],
+            &[
+                format!("retrieve:1:0x{TOKEN_WARM_MEMFD:x}"),
+                format!("preserve:1:0x{TOKEN_WARM_MEMFD:x}"),
+                "fdstore_remove:warm-cache".to_string(),
+                "barrier".to_string(),
+                "create:2:warm-cache".to_string(),
+                format!("preserve:2:0x{TOKEN_WARM_MEMFD:x}"),
+                "fdstore_push:2:warm-cache".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn systemd_daemon_warm_restore_and_verify_failure_preserves_fdstore() {
+        // 1. Valid warm restore re-arms into fresh outgoing session #2.
+        let mut warm_mfd = create_memfd("warm-restore-unit").expect("memfd");
+        populate_memfd(&mut warm_mfd, 1024 * 1024).expect("populate");
+        seal_memfd_immutable(&warm_mfd).expect("seal");
+        let mut ops = RecordingDaemonOps::new(Ok(warm_mfd), None);
+        let (out, mut got_mfd) = run_systemd_daemon_cycle(
+            &mut ops,
+            TestSession {
+                id: 1,
+                name: "warm-cache".into(),
+            },
+            "warm-cache",
+            1,
+            1024 * 1024,
+        )
+        .expect("warm restore");
+        assert_eq!(out.id, 2);
+        verify_memfd(&mut got_mfd, 1024 * 1024).expect("warm memfd still valid");
+
+        // 2. Corrupt incoming memfd -> MUST fail WITHOUT calling finish() or fdstore_remove().
+        let mut bad_mfd = create_memfd("warm-corrupt-unit").expect("memfd");
+        populate_memfd(&mut bad_mfd, 1024 * 1024).expect("populate");
+        bad_mfd.seek(SeekFrom::Start(0)).unwrap();
+        bad_mfd.write_all(&[0xFF]).unwrap();
+        let mut ops_bad = RecordingDaemonOps::new(Ok(bad_mfd), None);
+        let err = run_systemd_daemon_cycle(
+            &mut ops_bad,
+            TestSession {
+                id: 1,
+                name: "warm-cache".into(),
+            },
+            "warm-cache",
+            1,
+            1024 * 1024,
+        )
+        .expect_err("corrupt warm memfd must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let ev = ops_bad.events.borrow();
+        assert_eq!(
+            ev.as_slice(),
+            &[format!("retrieve:1:0x{TOKEN_WARM_MEMFD:x}")]
         );
     }
 }

@@ -1,18 +1,22 @@
 [Unit]
 Description=LUO Warm RAM Cache Daemon (systemd 262 LUOSession= + /dev/liveupdate)
 ConditionPathExists=/dev/liveupdate
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
-# Type=notify + NotifyAccess=main are required so systemd exports NOTIFY_SOCKET
-# for READY=1, FDSTORE=1, and FDSTOREREMOVE=1 (Type=simple defaults to NotifyAccess=none;
-# see systemd.service(5) and sd_notify(3)).
+# Type=notify + NotifyAccess=main + FileDescriptorStoreMax>=1 are required so systemd
+# exports NOTIFY_SOCKET and $FDSTORE for READY=1, FDSTORE=1, and FDSTOREREMOVE=1
+# (Type=simple defaults to NotifyAccess=none; see systemd.service(5) and sd_notify(3)).
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/local/bin/luo-warmcache systemd-daemon warm-cache 64
+# Install binary to /usr/local/sbin/luo-warmcache (or update path if installed under /usr/local/bin).
+ExecStart=/usr/local/sbin/luo-warmcache systemd-daemon warm-cache 64
 LUOSession=warm-cache
 FileDescriptorStorePreserve=yes
 FileDescriptorStoreMax=4
 Restart=on-failure
+RestartSec=1s
 
 [Install]
 WantedBy=multi-user.target

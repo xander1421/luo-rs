@@ -16,6 +16,7 @@ compile_error!(
     "luo-rs raw Linux FFI layouts require 64-bit little-endian Linux (x86_64, aarch64, or riscv64)"
 );
 
+pub mod crypto;
 pub mod luopack;
 pub mod sha256;
 
@@ -49,12 +50,18 @@ pub const LIVEUPDATE_SESSION_FINISH: usize = ioctl_none(LIVEUPDATE_IOCTL_TYPE, 0
 pub const LIVEUPDATE_SESSION_GET_NAME: usize = ioctl_none(LIVEUPDATE_IOCTL_TYPE, 0x43);
 
 #[cfg(target_arch = "x86_64")]
+const SYS_GETRANDOM: isize = 318;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+const SYS_GETRANDOM: isize = 278;
+
+#[cfg(target_arch = "x86_64")]
 const SYS_MEMFD_CREATE: isize = 319;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const SYS_MEMFD_CREATE: isize = 279;
 
 const MFD_CLOEXEC: u32 = 0x0001;
 const MFD_ALLOW_SEALING: u32 = 0x0002;
+const MFD_NOEXEC_SEAL: u32 = 0x0008;
 const SD_LISTEN_FDS_START: RawFd = 3;
 const MAX_LISTEN_FDS: i32 = 4096;
 const F_GETFD: i32 = 1;
@@ -66,6 +73,11 @@ pub const F_SEAL_SEAL: i32 = 0x0001;
 pub const F_SEAL_SHRINK: i32 = 0x0002;
 pub const F_SEAL_GROW: i32 = 0x0004;
 pub const F_SEAL_WRITE: i32 = 0x0008;
+pub const F_SEAL_EXEC: i32 = 0x0020;
+pub const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+pub const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+const PR_GET_DUMPABLE: i32 = 3;
+const PR_SET_DUMPABLE: i32 = 4;
 pub const O_RDONLY: i32 = 0;
 pub const O_WRONLY: i32 = 1;
 pub const O_RDWR: i32 = 2;
@@ -85,7 +97,10 @@ pub const O_NOFOLLOW: i32 = 0o400000;
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const MAP_SHARED: i32 = 0x01;
+const MAP_PRIVATE: i32 = 0x02;
+const MAP_ANONYMOUS: i32 = 0x20;
 const MADV_SEQUENTIAL: i32 = 2;
+const MADV_DONTDUMP: i32 = 16;
 const SC_PAGESIZE: i32 = 30;
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
@@ -100,6 +115,7 @@ const POLLNVAL: i16 = 0x0020;
 const EINTR: i32 = 4;
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
+const EINVAL: i32 = 22;
 
 static CLAIMED_LISTEN_FDS: OnceLock<Mutex<BTreeSet<RawFd>>> = OnceLock::new();
 
@@ -274,6 +290,8 @@ const _: () = {
 unsafe extern "C" {
     fn ioctl(fd: i32, request: IoctlReq, ...) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn prctl(option: i32, ...) -> i32;
+    fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
     fn syscall(num: isize, ...) -> isize;
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn sendmsg(sockfd: i32, msg: *const MsgHdr, flags: i32) -> isize;
@@ -292,7 +310,7 @@ unsafe extern "C" {
     fn sysconf(name: i32) -> isize;
 }
 
-fn system_page_size() -> io::Result<u64> {
+pub(crate) fn system_page_size() -> io::Result<u64> {
     static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
     if let Some(&ps) = PAGE_SIZE.get() {
         return Ok(ps);
@@ -383,6 +401,28 @@ fn encode_session_name(name: &str) -> io::Result<[u8; LIVEUPDATE_SESSION_NAME_LE
     let mut buf = [0u8; LIVEUPDATE_SESSION_NAME_LENGTH];
     buf[..bytes.len()].copy_from_slice(bytes);
     Ok(buf)
+}
+
+fn decode_session_name(raw: &[u8; LIVEUPDATE_SESSION_NAME_LENGTH]) -> io::Result<String> {
+    let Some(nul) = raw.iter().position(|&b| b == 0) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned unterminated LUO session name",
+        ));
+    };
+    if nul == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned empty LUO session name",
+        ));
+    }
+    let s = std::str::from_utf8(&raw[..nul]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned non-UTF-8 LUO session name",
+        )
+    })?;
+    Ok(s.to_owned())
 }
 
 /// Handle to `/dev/liveupdate` (exclusive-open singleton in Linux LUO).
@@ -605,12 +645,7 @@ impl LuoSession {
                 &mut args as *mut SessionGetNameArgs,
             )?;
         }
-        let nul = args
-            .name
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(args.name.len());
-        Ok(String::from_utf8_lossy(&args.name[..nul]).into_owned())
+        decode_session_name(&args.name)
     }
 
     pub fn preserve_fd<F: AsRawFd>(&self, target: &F, token: u64) -> io::Result<()> {
@@ -673,16 +708,175 @@ impl LuoSession {
     }
 }
 
-/// Create an anonymous Linux `memfd` (`MFD_CLOEXEC | MFD_ALLOW_SEALING`) backed by RAM.
+/// Disable core dumps and non-privileged `ptrace` attachment for the calling process
+/// via `prctl(PR_SET_DUMPABLE, 0)`.
+pub fn set_non_dumpable() -> io::Result<()> {
+    // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` takes only integer arguments.
+    let rc = unsafe { prctl(PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Query current process dumpability via `prctl(PR_GET_DUMPABLE)`.
+pub fn get_dumpable() -> io::Result<i32> {
+    // SAFETY: `prctl(PR_GET_DUMPABLE)` takes no pointers and returns dumpability flag.
+    let rc = unsafe { prctl(PR_GET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rc)
+}
+
+/// Fill `buf` with cryptographically secure random bytes from Linux `getrandom(2)`.
+pub fn getrandom_bytes(buf: &mut [u8]) -> io::Result<()> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let rem = &mut buf[off..];
+        // SAFETY: `rem` is a valid mutable byte buffer and `SYS_GETRANDOM` matches the target arch.
+        let rc = unsafe { syscall(SYS_GETRANDOM, rem.as_mut_ptr(), rem.len(), 0usize) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "getrandom returned 0 bytes",
+            ));
+        }
+        off += rc as usize;
+    }
+    Ok(())
+}
+
+/// Allocate a page-rounded anonymous RW mapping excluded from core dumps via `MADV_DONTDUMP`.
+pub(crate) fn mmap_anon_dontdump(min_len: usize) -> io::Result<(*mut u8, usize)> {
+    let page_size = usize::try_from(system_page_size()?)
+        .map_err(|_| io::Error::other("page size exceeds usize"))?;
+    let map_len = min_len
+        .max(1)
+        .checked_add(page_size - 1)
+        .map(|n| n & !(page_size - 1))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "anon mmap length overflow"))?;
+    // SAFETY: Anonymous private mapping with `fd = -1`, `offset = 0`, `map_len > 0`.
+    let ptr = unsafe {
+        mmap(
+            core::ptr::null_mut(),
+            map_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if ptr == usize::MAX as *mut core::ffi::c_void {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `[ptr, ptr + map_len)` is a page-aligned mapping we just created.
+    if unsafe { madvise(ptr, map_len, MADV_DONTDUMP) } < 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: Unmapping the just-created mapping on error.
+        let _ = unsafe { munmap(ptr, map_len) };
+        return Err(err);
+    }
+    Ok((ptr.cast::<u8>(), map_len))
+}
+
+/// Unmap a raw mapping previously created with [`mmap_anon_dontdump`].
+///
+/// # Safety
+/// `ptr` and `len` must match an active mapping not yet unmapped.
+pub(crate) unsafe fn munmap_raw(ptr: *mut u8, len: usize) {
+    // SAFETY: Upheld by caller's safety contract.
+    let _ = unsafe { munmap(ptr.cast::<core::ffi::c_void>(), len) };
+}
+
+/// Deallocate backing pages in `[offset, offset + len)` of an unsealed file/memfd while
+/// preserving its logical file size (`fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`).
+pub fn punch_hole<F: AsRawFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let off = i64::try_from(offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole offset > i64::MAX"))?;
+    let length = i64::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole len > i64::MAX"))?;
+    loop {
+        // SAFETY: `file` is a valid open descriptor and `off`/`length` are non-negative `i64`.
+        let rc = unsafe {
+            fallocate(
+                file.as_raw_fd(),
+                FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                off,
+                length,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Cryptographically shred an unsealed `memfd` in place: overwrite every byte with zeros
+/// via `write_volatile` under `MADV_DONTDUMP`, then deallocate every backing page with
+/// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`.
+pub fn shred_memfd(file: &File) -> io::Result<()> {
+    const WINDOW: usize = 4 * 1024 * 1024;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let mut off = 0u64;
+    while off < len {
+        let n = ((len - off) as usize).min(WINDOW);
+        // SAFETY: Caller exclusively owns this unsealed memfd and `off` is 4 MiB page-aligned.
+        let mut map = unsafe { MappedMemfd::map(file, off, n, true) }?;
+        let _ = map.madvise_dontdump();
+        if let Some(slice) = map.as_mut_slice() {
+            crypto::zeroize_bytes(slice);
+        }
+        drop(map);
+        off += n as u64;
+    }
+    let page_size = system_page_size()?;
+    let punch_len = len
+        .checked_add(page_size - 1)
+        .map(|v| v & !(page_size - 1))
+        .unwrap_or(len);
+    punch_hole(file, 0, punch_len)
+}
+
+/// Create an anonymous Linux `memfd` backed by RAM (`MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL`,
+/// cleanly falling back to `MFD_CLOEXEC | MFD_ALLOW_SEALING` on kernels without `MFD_NOEXEC_SEAL`).
 pub fn create_memfd(name: &str) -> io::Result<File> {
     let cname = CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in memfd name"))?;
-    let flags = (MFD_CLOEXEC | MFD_ALLOW_SEALING) as usize;
+    let primary_flags = (MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL) as usize;
     // SAFETY: `cname` is a valid NUL-terminated C string and `SYS_MEMFD_CREATE` matches
     // the compile-time gated target architecture.
-    let fd = unsafe { syscall(SYS_MEMFD_CREATE, cname.as_ptr(), flags) };
+    let mut fd = unsafe { syscall(SYS_MEMFD_CREATE, cname.as_ptr(), primary_flags) };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINVAL) {
+            let fallback_flags = (MFD_CLOEXEC | MFD_ALLOW_SEALING) as usize;
+            // SAFETY: Same valid `cname` and target-gated `SYS_MEMFD_CREATE`.
+            fd = unsafe { syscall(SYS_MEMFD_CREATE, cname.as_ptr(), fallback_flags) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            return Err(err);
+        }
     }
     // SAFETY: `memfd_create` returned a newly allocated, uniquely owned file descriptor.
     Ok(unsafe { File::from_raw_fd(fd as RawFd) })
@@ -809,6 +1003,22 @@ impl MappedMemfd {
         // SAFETY: `F_SEAL_WRITE | F_SEAL_SHRINK` guarantees immutability and non-truncation
         // across all processes, and `offset + len <= file_len` prevents `SIGBUS` past EOF.
         unsafe { Self::map(file, offset, len, false) }
+    }
+
+    /// Exclude this mapping from process core dumps via `madvise(MADV_DONTDUMP)`.
+    pub fn madvise_dontdump(&self) -> io::Result<()> {
+        // SAFETY: `[self.ptr, self.ptr + self.len)` is a live page-aligned mapping owned by `self`.
+        let rc = unsafe {
+            madvise(
+                self.ptr.cast::<core::ffi::c_void>(),
+                self.len,
+                MADV_DONTDUMP,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Borrow the mapped region as an immutable byte slice.
@@ -1087,6 +1297,29 @@ pub fn sd_notify_fdstore_file<F: AsFd>(fd_name: &str, file: &F) -> io::Result<bo
     };
     sd_notify_fdstore_file_to(&sock, fd_name, file)?;
     Ok(true)
+}
+
+fn sd_fdstore_max_from(notify_socket: Option<&str>, fdstore: Option<&str>) -> Option<u32> {
+    let sock = notify_socket?;
+    if sock.is_empty() {
+        return None;
+    }
+    let cap = fdstore?.parse::<u32>().ok()?;
+    (cap > 0).then_some(cap)
+}
+
+/// Return the service manager's advertised `FileDescriptorStoreMax=` capacity from
+/// `$FDSTORE` (systemd >= 254, see `systemd.exec(5)`) when `$NOTIFY_SOCKET` is also set.
+pub fn sd_fdstore_max() -> Option<u32> {
+    let sock = std::env::var("NOTIFY_SOCKET").ok();
+    let fdstore = std::env::var("FDSTORE").ok();
+    sd_fdstore_max_from(sock.as_deref(), fdstore.as_deref())
+}
+
+/// Returns `true` only when `$NOTIFY_SOCKET` is set AND `$FDSTORE` advertises a non-zero
+/// `FileDescriptorStoreMax=` capacity.
+pub fn sd_fdstore_enabled() -> bool {
+    sd_fdstore_max().is_some()
 }
 
 /// Push a fresh outgoing LUO session FD into `systemd`'s File Descriptor Store
@@ -1371,8 +1604,9 @@ mod tests {
         seal_memfd_immutable(&f).expect("seal_memfd_immutable");
         let seals = get_memfd_seals(&f).expect("get_memfd_seals");
         let required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
-        // Mask rather than `==` so hosts with `vm.memfd_noexec >= 1` (`F_SEAL_EXEC`) also pass.
+        // Mask rather than `==` so `MFD_NOEXEC_SEAL` / `vm.memfd_noexec >= 1` (`F_SEAL_EXEC`) also passes.
         assert_eq!(seals & required, required);
+        assert_eq!(seals & !(required | F_SEAL_EXEC), 0);
         // Any mutation (write, shrink, grow, writable mmap, extra seal) must fail with EPERM.
         assert_eq!(
             f.write_all(b"tamper").unwrap_err().kind(),
@@ -1505,5 +1739,103 @@ mod tests {
         let n2 = listener.recv(&mut buf).expect("recv fdstore");
         let _ = std::fs::remove_file(&sock_path);
         assert_eq!(&buf[..n2], b"FDSTORE=1\nFDNAME=warm-memfd\n");
+    }
+
+    #[test]
+    fn decode_session_name_rejects_invalid_utf8_empty_and_unterminated() {
+        let mut valid = [0u8; LIVEUPDATE_SESSION_NAME_LENGTH];
+        valid[..10].copy_from_slice(b"warm-cache");
+        assert_eq!(decode_session_name(&valid).unwrap(), "warm-cache");
+
+        // Max 63-byte valid name + NUL terminator.
+        let mut max_ok = [0u8; LIVEUPDATE_SESSION_NAME_LENGTH];
+        max_ok[..63].fill(b'z');
+        assert_eq!(decode_session_name(&max_ok).unwrap(), "z".repeat(63));
+
+        // Invalid UTF-8 bytes must be rejected (never silently replaced with U+FFFD).
+        let mut bad_utf8 = [0u8; LIVEUPDATE_SESSION_NAME_LENGTH];
+        bad_utf8[..4].copy_from_slice(&[b'a', 0xff, 0xfe, b'b']);
+        assert_eq!(
+            decode_session_name(&bad_utf8).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Empty name must be rejected.
+        let empty = [0u8; LIVEUPDATE_SESSION_NAME_LENGTH];
+        assert_eq!(
+            decode_session_name(&empty).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Unterminated 64-byte buffer (no NUL) must be rejected.
+        let no_nul = [b'x'; LIVEUPDATE_SESSION_NAME_LENGTH];
+        assert_eq!(
+            decode_session_name(&no_nul).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn sd_fdstore_max_requires_notify_socket_and_positive_fdstore_cap() {
+        assert_eq!(sd_fdstore_max_from(None, Some("4")), None);
+        assert_eq!(sd_fdstore_max_from(Some(""), Some("4")), None);
+        assert_eq!(sd_fdstore_max_from(Some("/run/systemd/notify"), None), None);
+        assert_eq!(
+            sd_fdstore_max_from(Some("/run/systemd/notify"), Some("")),
+            None
+        );
+        assert_eq!(
+            sd_fdstore_max_from(Some("/run/systemd/notify"), Some("0")),
+            None
+        );
+        assert_eq!(
+            sd_fdstore_max_from(Some("/run/systemd/notify"), Some("yes")),
+            None
+        );
+        assert_eq!(
+            sd_fdstore_max_from(Some("/run/systemd/notify"), Some("1")),
+            Some(1)
+        );
+        assert_eq!(
+            sd_fdstore_max_from(Some("/run/systemd/notify"), Some("4")),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn session_ioctl_error_paths_on_non_luo_fd() {
+        // Real kernel ioctl error paths: LUO ioctls on a memfd fail with ENOTTY/EINVAL.
+        let mfd = create_memfd("not-a-luo-session").expect("memfd");
+        let target = create_memfd("dummy-target").expect("memfd2");
+        let fake_sess = LuoSession::from_owned_fd(mfd.into()).expect("wrap fd");
+        assert!(fake_sess.name().is_err());
+        assert!(fake_sess.preserve_fd(&target, 1).is_err());
+        assert!(fake_sess.retrieve_fd(1).is_err());
+        assert!(fake_sess.finish().is_err());
+    }
+
+    #[test]
+    fn memfd_noexec_seal_supports_hole_punching_and_shredding() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        let mut f = create_memfd("punch-hole-test").expect("memfd");
+        // Write 1 MiB of non-zero data.
+        let data = vec![0x5Au8; 1024 * 1024];
+        f.write_all(&data).unwrap();
+        let before_blocks = f.metadata().unwrap().blocks();
+        assert!(before_blocks >= 2048, "expected allocated blocks");
+
+        // Punch first 512 KiB -> allocated blocks drop by ~half.
+        punch_hole(&f, 0, 512 * 1024).expect("punch first half");
+        let mid_blocks = f.metadata().unwrap().blocks();
+        assert!(
+            mid_blocks < before_blocks && mid_blocks > 0,
+            "mid_blocks={mid_blocks} before={before_blocks}"
+        );
+
+        // Shred remainder -> zero blocks left.
+        shred_memfd(&f).expect("shred_memfd");
+        assert_eq!(f.metadata().unwrap().blocks(), 0);
+        assert_eq!(f.metadata().unwrap().len(), 1024 * 1024);
     }
 }
