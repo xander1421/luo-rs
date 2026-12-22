@@ -17,48 +17,73 @@
 //!   closes the incoming session, creates a fresh outgoing LUO session with the
 //!   same kernel session name, re-preserves the exact same `memfd` and PCI fds,
 //!   and requires either `NOTIFY_SOCKET` (`FDSTORE=1`) handoff or `--hold`.
-//! - `systemd-daemon <fd_name> <size_mib>` (EXPERIMENTAL — untested on live systemd 262 PID 1):
+//! - `systemd-daemon <fd_name> <size_mib>`:
 //!   Runs under a `Type=notify` + `NotifyAccess=main` service manager passing a LUO
-//!   session via `LISTEN_FDS`: checks `NOTIFY_SOCKET` before finishing an incoming
-//!   session, distinguishes cold outgoing sessions strictly by `EINVAL` (never
-//!   `ENOENT`), recovers from same-kernel `EEXIST` restarts, and signals `READY=1`.
+//!   session via `LISTEN_FDS` (verified live on systemd 262 PID 1 + Linux 7.4 LUO):
+//!   checks `NOTIFY_SOCKET` before finishing an incoming session, distinguishes cold
+//!   outgoing sessions strictly by `EINVAL` (never `ENOENT`), recovers from same-kernel
+//!   `EEXIST` restarts, seals preserved `memfd`s immutable, and signals `READY=1`.
+//! - `bench <size_mib>`:
+//!   Real non-simulated benchmark comparing scalar copy-I/O vs hardware SHA-NI +
+//!   zero-copy `mmap` populate/verify on a real `<size_mib>` MiB `memfd`.
 
-use luo_rs::sha256::{Sha256, hex};
+use luo_rs::sha256::{Sha256, hex, sha_ni_supported};
 use luo_rs::{
-    LiveUpdate, LuoSession, create_memfd, sd_notify_barrier, sd_notify_fdstore,
-    sd_notify_fdstore_remove, sd_notify_ready,
+    LiveUpdate, LuoSession, MappedMemfd, O_NOFOLLOW, create_memfd, sd_notify_barrier,
+    sd_notify_fdstore, sd_notify_fdstore_remove, sd_notify_ready, seal_memfd_immutable,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CHUNK_BYTES: usize = 64 * 1024;
+/// 4 MiB page-aligned `MAP_SHARED` window for zero-copy populate/verify (fits L3 cache).
+const MMAP_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 const TOKEN_WARM_MEMFD: u64 = 0x5741_524D_0001;
 const TOKEN_PCI_DEV: u64 = 0x5741_524D_0002;
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 
-const USAGE: &str = "usage: luo-warmcache <preserve|retrieve|rearm|systemd-daemon> <session> <size_mib> [--hold] [--barrier] [pci|<count>|pci_dev_path ...]";
+const USAGE: &str = "usage: luo-warmcache <preserve|retrieve|rearm|systemd-daemon|bench> <session|size_mib> [size_mib] [--hold] [--barrier] [pci|<count>|pci_dev_path ...]";
+
+const DET_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
 
 fn fill_deterministic(buf: &mut [u8], offset: u64) {
-    for (i, slot) in buf.iter_mut().enumerate() {
-        let pos = offset.wrapping_add(i as u64);
-        let x = pos.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // Strength-reduced exact equivalent of `x = pos.wrapping_mul(DET_MUL)`:
+    // `(pos + k) * DET_MUL == x + k * DET_MUL (mod 2^64)`.
+    let mut pos = offset;
+    let mut x = offset.wrapping_mul(DET_MUL);
+    let (chunks, rem) = buf.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let mut out = [0u8; 8];
+        for lane in &mut out {
+            *lane = ((x >> 56) ^ (x >> 24) ^ pos) as u8;
+            x = x.wrapping_add(DET_MUL);
+            pos = pos.wrapping_add(1);
+        }
+        *chunk = out;
+    }
+    for slot in rem {
         *slot = ((x >> 56) ^ (x >> 24) ^ pos) as u8;
+        x = x.wrapping_add(DET_MUL);
+        pos = pos.wrapping_add(1);
     }
 }
 
 fn populate_memfd(file: &mut File, total_bytes: u64) -> io::Result<[u8; 32]> {
-    let mut buf = vec![0u8; CHUNK_BYTES];
+    file.set_len(total_bytes)?;
     let mut hasher = Sha256::new();
     let mut off = 0u64;
     while off < total_bytes {
-        let n = ((total_bytes - off) as usize).min(CHUNK_BYTES);
-        fill_deterministic(&mut buf[..n], off);
-        hasher.update(&buf[..n]);
-        file.write_all(&buf[..n])?;
+        let n = ((total_bytes - off) as usize).min(MMAP_WINDOW_BYTES);
+        let mut map = MappedMemfd::map(file, off, n, true)?;
+        let slice = map.as_mut_slice().expect("rw mapping");
+        fill_deterministic(slice, off);
+        hasher.update(slice);
+        drop(map);
         off += n as u64;
     }
     Ok(hasher.finalize())
@@ -72,10 +97,54 @@ fn verify_memfd(file: &mut File, total_bytes: u64) -> io::Result<[u8; 32]> {
             format!("preserved memfd size mismatch: actual={actual_len} expect={total_bytes}"),
         ));
     }
+    let mut expect = vec![0u8; CHUNK_BYTES];
+    let mut actual_hash = Sha256::new();
+    let mut off = 0u64;
+    while off < total_bytes {
+        let win = ((total_bytes - off) as usize).min(MMAP_WINDOW_BYTES);
+        let map = MappedMemfd::map(file, off, win, false)?;
+        let actual_win = map.as_slice();
+        let mut inner = 0usize;
+        while inner < win {
+            let n = (win - inner).min(CHUNK_BYTES);
+            let cur_off = off + inner as u64;
+            fill_deterministic(&mut expect[..n], cur_off);
+            if actual_win[inner..inner + n] != expect[..n] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("byte mismatch in preserved memfd at offset {cur_off}"),
+                ));
+            }
+            actual_hash.update(&actual_win[inner..inner + n]);
+            inner += n;
+        }
+        drop(map);
+        off += win as u64;
+    }
+    Ok(actual_hash.finalize())
+}
+
+fn populate_memfd_legacy_scalar(file: &mut File, total_bytes: u64) -> io::Result<[u8; 32]> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; CHUNK_BYTES];
+    let mut hasher = Sha256::new_scalar();
+    let mut off = 0u64;
+    while off < total_bytes {
+        let n = ((total_bytes - off) as usize).min(CHUNK_BYTES);
+        fill_deterministic(&mut buf[..n], off);
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n])?;
+        off += n as u64;
+    }
+    Ok(hasher.finalize())
+}
+
+fn verify_memfd_legacy_scalar(file: &mut File, total_bytes: u64) -> io::Result<[u8; 32]> {
     file.seek(SeekFrom::Start(0))?;
     let mut actual = vec![0u8; CHUNK_BYTES];
     let mut expect = vec![0u8; CHUNK_BYTES];
-    let mut actual_hash = Sha256::new();
+    let mut hasher = Sha256::new_scalar();
     let mut off = 0u64;
     while off < total_bytes {
         let n = ((total_bytes - off) as usize).min(CHUNK_BYTES);
@@ -84,13 +153,91 @@ fn verify_memfd(file: &mut File, total_bytes: u64) -> io::Result<[u8; 32]> {
         if actual[..n] != expect[..n] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("byte mismatch in preserved memfd at offset {off}"),
+                format!("byte mismatch at offset {off}"),
             ));
         }
-        actual_hash.update(&actual[..n]);
+        hasher.update(&actual[..n]);
         off += n as u64;
     }
-    Ok(actual_hash.finalize())
+    Ok(hasher.finalize())
+}
+
+fn run_bench(size_mib: u64) -> io::Result<()> {
+    let total_bytes = size_mib
+        .checked_mul(1024 * 1024)
+        .filter(|&b| b > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid size_mib"))?;
+
+    let mut mfd_legacy = create_memfd("luo-bench-legacy")?;
+    let t0 = Instant::now();
+    let d_leg_pop = populate_memfd_legacy_scalar(&mut mfd_legacy, total_bytes)?;
+    let leg_pop = t0.elapsed();
+    let t1 = Instant::now();
+    let d_leg_ver = verify_memfd_legacy_scalar(&mut mfd_legacy, total_bytes)?;
+    let leg_ver = t1.elapsed();
+    assert_eq!(d_leg_pop, d_leg_ver);
+
+    let mut mfd_fast = create_memfd("luo-bench-fast")?;
+    let t2 = Instant::now();
+    let d_fast_pop = populate_memfd(&mut mfd_fast, total_bytes)?;
+    let fast_pop = t2.elapsed();
+    seal_memfd_immutable(&mfd_fast)?;
+    let t3 = Instant::now();
+    let d_fast_ver = verify_memfd(&mut mfd_fast, total_bytes)?;
+    let fast_ver = t3.elapsed();
+    assert_eq!(d_fast_pop, d_fast_ver);
+    assert_eq!(
+        d_fast_pop, d_leg_pop,
+        "fast digest must match scalar digest"
+    );
+
+    // Also measure pure SHA-256 hashing throughput over the same mapped memfd (no fill overhead).
+    let map = MappedMemfd::map(&mfd_fast, 0, total_bytes as usize, false)?;
+    let slice = map.as_slice();
+    let t4 = Instant::now();
+    let mut sw = Sha256::new_scalar();
+    sw.update(slice);
+    let d_sw = sw.finalize();
+    let sw_dur = t4.elapsed();
+
+    let t5 = Instant::now();
+    let mut hw = Sha256::new();
+    hw.update(slice);
+    let d_hw = hw.finalize();
+    let hw_dur = t5.elapsed();
+    assert_eq!(d_sw, d_hw);
+    assert_eq!(d_hw, d_leg_pop);
+
+    let mb = total_bytes as f64 / (1024.0 * 1024.0);
+    println!(
+        "LUO-RS BENCH ({size_mib} MiB, sha_ni={}): sha256={}",
+        sha_ni_supported(),
+        hex(&d_hw)
+    );
+    println!(
+        "  pure SHA-256 scalar : {:7.2} ms ({:7.1} MiB/s)",
+        sw_dur.as_secs_f64() * 1000.0,
+        mb / sw_dur.as_secs_f64()
+    );
+    println!(
+        "  pure SHA-256 hw/fast: {:7.2} ms ({:7.1} MiB/s)  [{:.2}x]",
+        hw_dur.as_secs_f64() * 1000.0,
+        mb / hw_dur.as_secs_f64(),
+        sw_dur.as_secs_f64() / hw_dur.as_secs_f64()
+    );
+    println!(
+        "  populate legacy/fast: {:7.2} ms -> {:7.2} ms  [{:.2}x]",
+        leg_pop.as_secs_f64() * 1000.0,
+        fast_pop.as_secs_f64() * 1000.0,
+        leg_pop.as_secs_f64() / fast_pop.as_secs_f64()
+    );
+    println!(
+        "  verify   legacy/fast: {:7.2} ms -> {:7.2} ms  [{:.2}x]",
+        leg_ver.as_secs_f64() * 1000.0,
+        fast_ver.as_secs_f64() * 1000.0,
+        leg_ver.as_secs_f64() / fast_ver.as_secs_f64()
+    );
+    Ok(())
 }
 
 fn acquire_session(name: &str, retrieve: bool) -> io::Result<(LuoSession, &'static str, bool)> {
@@ -164,6 +311,12 @@ fn hold_forever(sess: LuoSession, _mfd: File, _pci: Vec<File>) -> ! {
 
 fn run() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "bench" {
+        let size_mib: u64 = args[2].parse().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "size_mib must be positive int")
+        })?;
+        return run_bench(size_mib);
+    }
     if args.len() < 4 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
     }
@@ -184,11 +337,16 @@ fn run() -> io::Result<()> {
             let kernel_name = sess.name()?;
             let mut mfd = create_memfd("luo-rs-warmcache")?;
             let digest = populate_memfd(&mut mfd, total_bytes)?;
+            seal_memfd_immutable(&mfd)?;
             sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
             let mut pci_kept: Vec<File> = Vec::new();
             for (idx, pci_path) in flags.paths.iter().enumerate() {
                 let token = TOKEN_PCI_DEV + idx as u64;
-                let pf = OpenOptions::new().read(true).write(true).open(pci_path)?;
+                let pf = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(O_NOFOLLOW)
+                    .open(pci_path)?;
                 sess.preserve_fd(&pf, token)?;
                 println!("LUO-RS: preserved PCI device {pci_path} (token=0x{token:x})");
                 pci_kept.push(pf);
@@ -307,7 +465,11 @@ fn run() -> io::Result<()> {
             let mut pci_kept: Vec<File> = Vec::new();
             for (idx, pci_path) in flags.paths.iter().enumerate() {
                 let token = TOKEN_PCI_DEV + idx as u64;
-                let pf = OpenOptions::new().read(true).write(true).open(pci_path)?;
+                let pf = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(O_NOFOLLOW)
+                    .open(pci_path)?;
                 out_sess.preserve_fd(&pf, token).map_err(|e| {
                     io::Error::new(e.kind(), format!("re-preserve {pci_path}: {e}"))
                 })?;
@@ -409,6 +571,7 @@ fn run() -> io::Result<()> {
                     // occurs on an incoming session missing TOKEN_WARM_MEMFD).
                     let mut mfd = create_memfd("luo-rs-warmcache")?;
                     let digest = populate_memfd(&mut mfd, total_bytes)?;
+                    seal_memfd_immutable(&mfd)?;
                     let active_sess = match sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD) {
                         Ok(()) => sess,
                         Err(e) if e.raw_os_error() == Some(EEXIST) => {

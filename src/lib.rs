@@ -24,6 +24,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{align_of, offset_of, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -52,12 +53,27 @@ const SYS_MEMFD_CREATE: isize = 319;
 const SYS_MEMFD_CREATE: isize = 279;
 
 const MFD_CLOEXEC: u32 = 0x0001;
+const MFD_ALLOW_SEALING: u32 = 0x0002;
 const SD_LISTEN_FDS_START: RawFd = 3;
 const MAX_LISTEN_FDS: i32 = 4096;
 const F_GETFD: i32 = 1;
 const F_SETFD: i32 = 2;
 const FD_CLOEXEC: i32 = 1;
+const F_ADD_SEALS: i32 = 1033;
+const F_GET_SEALS: i32 = 1034;
+pub const F_SEAL_SEAL: i32 = 0x0001;
+pub const F_SEAL_SHRINK: i32 = 0x0002;
+pub const F_SEAL_GROW: i32 = 0x0004;
+pub const F_SEAL_WRITE: i32 = 0x0008;
 const O_CLOEXEC: i32 = 0o2000000;
+#[cfg(target_arch = "aarch64")]
+pub const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+pub const O_NOFOLLOW: i32 = 0o400000;
+const PROT_READ: i32 = 0x1;
+const PROT_WRITE: i32 = 0x2;
+const MAP_SHARED: i32 = 0x01;
+const MADV_SEQUENTIAL: i32 = 2;
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
 const AF_UNIX: u16 = 1;
@@ -68,6 +84,7 @@ const POLLIN: i16 = 0x0001;
 const POLLERR: i16 = 0x0008;
 const POLLHUP: i16 = 0x0010;
 const POLLNVAL: i16 = 0x0020;
+const EINTR: i32 = 4;
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 
@@ -249,6 +266,36 @@ unsafe extern "C" {
     fn sendmsg(sockfd: i32, msg: *const MsgHdr, flags: i32) -> isize;
     fn pipe2(fds: *mut i32, flags: i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn mmap(
+        addr: *mut core::ffi::c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut core::ffi::c_void;
+    fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
+    fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
+}
+
+/// Invoke a pointer-argument `ioctl` retrying on `EINTR`.
+///
+/// # Safety
+/// Caller must ensure `fd` is an open descriptor supporting `request` and `arg` points to
+/// a valid UAPI struct matching `request` for the duration of the syscall.
+unsafe fn ioctl_retry<T>(fd: RawFd, request: usize, arg: *mut T) -> io::Result<()> {
+    loop {
+        // SAFETY: Upheld by caller's safety contract.
+        let rc = unsafe { ioctl(fd, request as IoctlReq, arg) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
 }
 
 /// Set `FD_CLOEXEC` on `fd` so child processes never inherit privileged LUO FDs.
@@ -306,6 +353,7 @@ impl LiveUpdate {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(O_NOFOLLOW)
             .open("/dev/liveupdate")?;
         Ok(Self { file })
     }
@@ -334,15 +382,12 @@ impl LiveUpdate {
         };
         // SAFETY: `self.file` is an open `/dev/liveupdate` descriptor and `args` matches
         // `struct liveupdate_ioctl_create_session` in `include/uapi/linux/liveupdate.h`.
-        let rc = unsafe {
-            ioctl(
+        unsafe {
+            ioctl_retry(
                 self.file.as_raw_fd(),
-                LIVEUPDATE_IOCTL_CREATE_SESSION as IoctlReq,
+                LIVEUPDATE_IOCTL_CREATE_SESSION,
                 &mut args as *mut CreateSessionArgs,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+            )?;
         }
         if args.fd < 0 {
             return Err(io::Error::other("kernel returned invalid session fd"));
@@ -386,15 +431,12 @@ impl LiveUpdate {
         };
         // SAFETY: `self.file` is an open `/dev/liveupdate` descriptor and `args` matches
         // `struct liveupdate_ioctl_retrieve_session` in `include/uapi/linux/liveupdate.h`.
-        let rc = unsafe {
-            ioctl(
+        unsafe {
+            ioctl_retry(
                 self.file.as_raw_fd(),
-                LIVEUPDATE_IOCTL_RETRIEVE_SESSION as IoctlReq,
+                LIVEUPDATE_IOCTL_RETRIEVE_SESSION,
                 &mut args as *mut RetrieveSessionArgs,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+            )?;
         }
         if args.fd < 0 {
             return Err(io::Error::other("kernel returned invalid session fd"));
@@ -515,15 +557,12 @@ impl LuoSession {
         };
         // SAFETY: `self.fd` is an open LUO session descriptor and `args` matches
         // `struct liveupdate_session_get_name`.
-        let rc = unsafe {
-            ioctl(
+        unsafe {
+            ioctl_retry(
                 self.fd.as_raw_fd(),
-                LIVEUPDATE_SESSION_GET_NAME as IoctlReq,
+                LIVEUPDATE_SESSION_GET_NAME,
                 &mut args as *mut SessionGetNameArgs,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+            )?;
         }
         let nul = args
             .name
@@ -541,15 +580,12 @@ impl LuoSession {
         };
         // SAFETY: `self.fd` is an open LUO session descriptor and `args` matches
         // `struct liveupdate_session_preserve_fd`.
-        let rc = unsafe {
-            ioctl(
+        unsafe {
+            ioctl_retry(
                 self.fd.as_raw_fd(),
-                LIVEUPDATE_SESSION_PRESERVE_FD as IoctlReq,
+                LIVEUPDATE_SESSION_PRESERVE_FD,
                 &mut args as *mut PreserveFdArgs,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+            )?;
         }
         Ok(())
     }
@@ -562,15 +598,12 @@ impl LuoSession {
         };
         // SAFETY: `self.fd` is an open LUO session descriptor and `args` matches
         // `struct liveupdate_session_retrieve_fd`.
-        let rc = unsafe {
-            ioctl(
+        unsafe {
+            ioctl_retry(
                 self.fd.as_raw_fd(),
-                LIVEUPDATE_SESSION_RETRIEVE_FD as IoctlReq,
+                LIVEUPDATE_SESSION_RETRIEVE_FD,
                 &mut args as *mut RetrieveFdArgs,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+            )?;
         }
         if args.fd < 0 {
             return Err(io::Error::other("kernel returned invalid retrieved fd"));
@@ -588,32 +621,126 @@ impl LuoSession {
         };
         // SAFETY: `self.fd` is an open LUO session descriptor and `args` matches
         // `struct liveupdate_session_finish`.
-        let rc = unsafe {
-            ioctl(
+        unsafe {
+            ioctl_retry(
                 self.fd.as_raw_fd(),
-                LIVEUPDATE_SESSION_FINISH as IoctlReq,
+                LIVEUPDATE_SESSION_FINISH,
                 &mut args as *mut SessionFinishArgs,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+            )?;
         }
         Ok(())
     }
 }
 
-/// Create an anonymous Linux `memfd` (`MFD_CLOEXEC`) backed by RAM.
+/// Create an anonymous Linux `memfd` (`MFD_CLOEXEC | MFD_ALLOW_SEALING`) backed by RAM.
 pub fn create_memfd(name: &str) -> io::Result<File> {
     let cname = CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in memfd name"))?;
+    let flags = (MFD_CLOEXEC | MFD_ALLOW_SEALING) as usize;
     // SAFETY: `cname` is a valid NUL-terminated C string and `SYS_MEMFD_CREATE` matches
     // the compile-time gated target architecture.
-    let fd = unsafe { syscall(SYS_MEMFD_CREATE, cname.as_ptr(), MFD_CLOEXEC as usize) };
+    let fd = unsafe { syscall(SYS_MEMFD_CREATE, cname.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `memfd_create` returned a newly allocated, uniquely owned file descriptor.
     Ok(unsafe { File::from_raw_fd(fd as RawFd) })
+}
+
+/// Apply `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL` to a sealable `memfd`
+/// so its size and contents are immutable (all four seals are in `MEMFD_LUO_ALL_SEALS`
+/// and preserved across kexec by `mm/memfd_luo.c`). Must be called with no active writable
+/// `MAP_SHARED` mappings and before `LIVEUPDATE_SESSION_PRESERVE_FD`.
+pub fn seal_memfd_immutable<F: AsRawFd>(file: &F) -> io::Result<()> {
+    let seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
+    // SAFETY: `F_ADD_SEALS` validates the descriptor and integer seal bitmask in the kernel.
+    let rc = unsafe { fcntl(file.as_raw_fd(), F_ADD_SEALS, seals) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Read the active seal bitmask on a `memfd` via `F_GET_SEALS`.
+pub fn get_memfd_seals<F: AsRawFd>(file: &F) -> io::Result<i32> {
+    // SAFETY: `F_GET_SEALS` reads the descriptor's seal mask without dereferencing pointers.
+    let rc = unsafe { fcntl(file.as_raw_fd(), F_GET_SEALS) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rc)
+}
+
+/// RAII zero-copy `MAP_SHARED` window over a `memfd` region. Guarantees `munmap` on drop.
+pub struct MappedMemfd {
+    ptr: *mut u8,
+    len: usize,
+    writable: bool,
+}
+
+impl MappedMemfd {
+    /// Map `[offset, offset + len)` of `file` via `MAP_SHARED`.
+    /// `offset` must be page-aligned (4 KiB); `len` must be non-zero.
+    pub fn map<F: AsRawFd>(file: &F, offset: u64, len: usize, writable: bool) -> io::Result<Self> {
+        if len == 0 || (offset & 0xfff) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mmap window must be non-zero and 4 KiB page-aligned",
+            ));
+        }
+        let off = i64::try_from(offset).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "mmap offset overflows i64")
+        })?;
+        let prot = if writable {
+            PROT_READ | PROT_WRITE
+        } else {
+            PROT_READ
+        };
+        // SAFETY: `file` is a valid open descriptor, `offset` is page-aligned, and `len > 0`.
+        let ptr = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                len,
+                prot,
+                MAP_SHARED,
+                file.as_raw_fd(),
+                off,
+            )
+        };
+        if ptr == usize::MAX as *mut core::ffi::c_void {
+            return Err(io::Error::last_os_error());
+        }
+        // Advisory hint for sequential scan; ignore failure.
+        // SAFETY: `[ptr, ptr + len)` is a live mapping we just created.
+        let _ = unsafe { madvise(ptr, len, MADV_SEQUENTIAL) };
+        Ok(Self {
+            ptr: ptr.cast::<u8>(),
+            len,
+            writable,
+        })
+    }
+
+    /// Borrow the mapped region as an immutable byte slice.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `[self.ptr, self.ptr + self.len)` is a live `MAP_SHARED` mapping owned by `self`.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// Borrow the mapped region as a mutable byte slice (`None` if mapped read-only).
+    pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
+        if !self.writable {
+            return None;
+        }
+        // SAFETY: `self.writable` is true (`PROT_READ | PROT_WRITE`) and `&mut self` grants unique access.
+        Some(unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) })
+    }
+}
+
+impl Drop for MappedMemfd {
+    fn drop(&mut self) {
+        // SAFETY: `[self.ptr, self.ptr + self.len)` was returned by `mmap` and has not been unmapped.
+        let _ = unsafe { munmap(self.ptr.cast::<core::ffi::c_void>(), self.len) };
+    }
 }
 
 fn find_systemd_fd_matching(
@@ -1076,5 +1203,42 @@ mod tests {
         let after = unsafe { fcntl(f.as_raw_fd(), F_GETFD) };
         assert!(after >= 0);
         assert_ne!(after & FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn sealed_memfd_blocks_writes_truncation_and_further_seals() {
+        use std::io::Write;
+        let mut f = create_memfd("seal-immutable-test").expect("memfd");
+        f.set_len(8192).expect("set_len");
+        {
+            let mut map = MappedMemfd::map(&f, 0, 8192, true).expect("rw map");
+            map.as_mut_slice().unwrap().fill(0x5a);
+        }
+        seal_memfd_immutable(&f).expect("seal_memfd_immutable");
+        let seals = get_memfd_seals(&f).expect("get_memfd_seals");
+        assert_eq!(
+            seals,
+            F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL
+        );
+        // Any mutation (write, shrink, grow, writable mmap, extra seal) must fail with EPERM.
+        assert_eq!(
+            f.write_all(b"tamper").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            f.set_len(4096).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            f.set_len(16384).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            MappedMemfd::map(&f, 0, 8192, true).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Read-only zero-copy mmap still succeeds and reads exact preserved bytes.
+        let ro = MappedMemfd::map(&f, 0, 8192, false).expect("ro map");
+        assert!(ro.as_slice().iter().all(|&b| b == 0x5a));
     }
 }
