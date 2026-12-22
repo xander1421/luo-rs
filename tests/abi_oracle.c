@@ -151,8 +151,6 @@ int main(void)
     CHECK_EQ(PROT_READ, 0x1);
     CHECK_EQ(PROT_WRITE, 0x2);
     CHECK_EQ(MAP_SHARED, 0x01);
-    CHECK_EQ(MAP_PRIVATE, 0x02);
-    CHECK_EQ(MAP_ANONYMOUS, 0x20);
     CHECK_EQ(MADV_SEQUENTIAL, 2);
     CHECK_EQ(MADV_DONTDUMP, 16);
     CHECK_EQ(_SC_PAGESIZE, 30);
@@ -167,10 +165,8 @@ int main(void)
     CHECK_EQ(EINVAL, 22);
     CHECK_EQ(ENOENT, 2);
 #if defined(__x86_64__)
-    CHECK_EQ(__NR_getrandom, 318);
     CHECK_EQ(__NR_memfd_create, 319);
 #elif defined(__aarch64__) || defined(__riscv)
-    CHECK_EQ(__NR_getrandom, 278);
     CHECK_EQ(__NR_memfd_create, 279);
 #endif
 

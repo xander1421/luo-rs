@@ -1,6 +1,6 @@
-//! `LUOPACK1`: deterministic, cryptographically verified binary multi-file archive
+//! `LUOPACK1`: deterministic, SHA-256 verified binary multi-file archive
 //! designed for preservation inside a single Linux Live Update Orchestrator (`LUO`)
-//! sealed `memfd` (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`).
+//! `memfd` (sealed immutable by default, or `--unsealed` for `--punch-hole` restore).
 //!
 //! Wire format (all integers little-endian):
 //! - Fixed header (`72` bytes):
@@ -22,10 +22,6 @@
 //! - Payload section (`total_payload_len` bytes):
 //!   - Raw concatenated file bytes in manifest order.
 
-use crate::crypto::{
-    AEAD_FRAME_OVERHEAD, EphemeralKeyRecord, TAG_LEN, aead_decrypt_in_place, aead_encrypt_in_place,
-    build_chunk_aad, derive_chunk_nonce, zeroize_bytes,
-};
 use crate::sha256::{Sha256, hex};
 use crate::{
     F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE, MappedMemfd, O_CLOEXEC, O_CREAT,
@@ -53,11 +49,9 @@ pub const MAX_COMPONENT_LEN: usize = 255;
 pub const REGULAR_PERM_MASK: u32 = 0o0777;
 /// Dedicated 64-bit LUO preservation token (`"LUOPACK\x01"`).
 pub const TOKEN_LUOPACK1: u64 = 0x4C55_4F50_4143_4B01;
-/// Header flag bit indicating each entry payload is framed as chunked RFC 8439 ChaCha20-Poly1305 AEAD.
-pub const LUOPACK_FLAG_ENCRYPTED: u32 = 1 << 0;
 /// Single-entry archive path used by zero-double-buffer CRIU streaming (`pack-stream` / `unpack-stream`).
 pub const STREAM_ENTRY_NAME: &str = "criu.stream";
-/// Bounded 256 KiB streaming I/O and AEAD frame chunk size.
+/// Bounded 256 KiB streaming I/O chunk size.
 pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 /// Cadence (8 MiB) for punching consumed holes from unsealed `memfd`s during `--punch-hole` restore.
 pub const PUNCH_HOLE_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
@@ -215,9 +209,6 @@ pub struct PackDirOptions {
     /// Unlink each regular file from `src_dir` immediately after copying and verifying it into
     /// the `memfd` so tmpfs source dumps avoid 2x RAM spikes.
     pub unlink_source: bool,
-    /// Encrypt every entry payload with chunked RFC 8439 ChaCha20-Poly1305 using a fresh
-    /// ephemeral key stored in a companion unsealed 4 KiB key-memfd.
-    pub encrypt: bool,
 }
 
 impl Default for PackDirOptions {
@@ -225,7 +216,6 @@ impl Default for PackDirOptions {
         Self {
             seal: true,
             unlink_source: false,
-            encrypt: false,
         }
     }
 }
@@ -237,9 +227,6 @@ pub struct StreamPackOptions {
     pub max_bytes: Option<u64>,
     /// Seal the output `memfd` immutable (`false` for `--unsealed`).
     pub seal: bool,
-    /// Encrypt the stream in 256 KiB RFC 8439 ChaCha20-Poly1305 AEAD frames with an
-    /// unsealed 4 KiB ephemeral key-memfd.
-    pub encrypt: bool,
 }
 
 impl Default for StreamPackOptions {
@@ -247,19 +234,17 @@ impl Default for StreamPackOptions {
         Self {
             max_bytes: None,
             seal: true,
-            encrypt: false,
         }
     }
 }
 
 /// Options for extracting a verified `LUOPACK1` archive into a directory.
-pub struct UnpackOptions<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnpackOptions {
     pub mode: ExtractMode,
     /// Punch consumed pages out of an unsealed `memfd` every 8 MiB (requires `SESSION_FINISH`
     /// beforehand on LUO-retrieved `memfd`s).
     pub punch_hole: bool,
-    /// Ephemeral AEAD key record when unpacking a `LUOPACK_FLAG_ENCRYPTED` archive.
-    pub key: Option<&'a EphemeralKeyRecord>,
 }
 
 /// File permission policy when extracting a verified `LUOPACK1` archive.
@@ -707,114 +692,6 @@ fn read_chunk_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize
     Ok(filled)
 }
 
-fn encrypted_entry_len(plain_len: u64) -> Result<u64, LuopackError> {
-    let data_chunks = plain_len.div_ceil(STREAM_CHUNK_BYTES as u64);
-    let total_frames = data_chunks
-        .checked_add(1)
-        .ok_or(LuopackError::IntegerOverflow("encrypted AEAD frame count"))?;
-    let overhead = total_frames
-        .checked_mul(AEAD_FRAME_OVERHEAD)
-        .ok_or(LuopackError::IntegerOverflow("encrypted AEAD overhead"))?;
-    plain_len
-        .checked_add(overhead)
-        .ok_or(LuopackError::IntegerOverflow("encrypted entry payload_len"))
-}
-
-fn encrypt_entry_stream<R: Read, W: Write>(
-    input: &mut R,
-    dst: &mut W,
-    entry_idx: u32,
-    key_rec: &EphemeralKeyRecord,
-    max_stored_bytes: Option<u64>,
-    expected_plain_len: Option<(&str, u64)>,
-) -> Result<(u64, u64, [u8; 32]), LuopackError> {
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-    let mut hasher = Sha256::new();
-    let mut stored_len: u64 = 0;
-    let mut plain_len: u64 = 0;
-    let mut ctr: u64 = 0;
-
-    loop {
-        let n = read_chunk_up_to(input, &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        plain_len = plain_len
-            .checked_add(n as u64)
-            .ok_or(LuopackError::IntegerOverflow("encrypted plaintext bytes"))?;
-        if let Some((path, expect)) = expected_plain_len
-            && plain_len > expect
-        {
-            zeroize_bytes(&mut buf);
-            return Err(LuopackError::InvalidManifest(format!(
-                "source file '{path}' grew while packing (expected {expect} bytes)"
-            )));
-        }
-        let frame_len = (n as u64)
-            .checked_add(AEAD_FRAME_OVERHEAD)
-            .ok_or(LuopackError::IntegerOverflow("AEAD frame length"))?;
-        let next_stored = stored_len
-            .checked_add(frame_len)
-            .ok_or(LuopackError::IntegerOverflow("encrypted stored bytes"))?;
-        if let Some(limit) = max_stored_bytes
-            && next_stored > limit
-        {
-            zeroize_bytes(&mut buf);
-            return Err(LuopackError::LimitExceeded(format!(
-                "stream payload exceeds --max-bytes ceiling ({next_stored} > {limit})"
-            )));
-        }
-        let nonce = derive_chunk_nonce(key_rec.base_nonce(), entry_idx, ctr);
-        let aad = build_chunk_aad(entry_idx, ctr, false);
-        let tag = aead_encrypt_in_place(key_rec.key(), &nonce, &aad, &mut buf[..n]);
-        let len_le = (n as u32).to_le_bytes();
-        dst.write_all(&len_le)?;
-        dst.write_all(&buf[..n])?;
-        dst.write_all(&tag)?;
-        hasher.update(&len_le);
-        hasher.update(&buf[..n]);
-        hasher.update(&tag);
-        stored_len = next_stored;
-        ctr = ctr
-            .checked_add(1)
-            .ok_or(LuopackError::IntegerOverflow("AEAD chunk counter"))?;
-    }
-
-    if let Some((path, expect)) = expected_plain_len
-        && plain_len != expect
-    {
-        zeroize_bytes(&mut buf);
-        return Err(LuopackError::InvalidManifest(format!(
-            "source file '{path}' shrank while packing (expected {expect} bytes, read {plain_len})"
-        )));
-    }
-
-    // Final authenticated sentinel frame (`chunk_len == 0`, `is_final == true`) prevents truncation.
-    let next_stored = stored_len
-        .checked_add(AEAD_FRAME_OVERHEAD)
-        .ok_or(LuopackError::IntegerOverflow("AEAD final frame length"))?;
-    if let Some(limit) = max_stored_bytes
-        && next_stored > limit
-    {
-        zeroize_bytes(&mut buf);
-        return Err(LuopackError::LimitExceeded(format!(
-            "stream payload exceeds --max-bytes ceiling ({next_stored} > {limit})"
-        )));
-    }
-    let nonce = derive_chunk_nonce(key_rec.base_nonce(), entry_idx, ctr);
-    let aad = build_chunk_aad(entry_idx, ctr, true);
-    let final_tag = aead_encrypt_in_place(key_rec.key(), &nonce, &aad, &mut []);
-    let zero_len = 0u32.to_le_bytes();
-    dst.write_all(&zero_len)?;
-    dst.write_all(&final_tag)?;
-    hasher.update(&zero_len);
-    hasher.update(&final_tag);
-    stored_len = next_stored;
-
-    zeroize_bytes(&mut buf);
-    Ok((stored_len, plain_len, hasher.finalize()))
-}
-
 struct HolePunchTracker {
     enabled: bool,
     page_size: u64,
@@ -878,7 +755,6 @@ fn pack_dir_write_with_options(
     src_dir: &Path,
     dst: &mut File,
     unlink_source: bool,
-    key_rec: Option<&EphemeralKeyRecord>,
 ) -> Result<PackSummary, LuopackError> {
     let clean_src = strip_trailing_slashes(src_dir);
     let root_fd = open_dir_nofollow(&clean_src, "source directory")?;
@@ -890,11 +766,6 @@ fn pack_dir_write_with_options(
     let path_refs: Vec<&str> = pending.iter().map(|p| p.rel_path.as_str()).collect();
     check_prefix_conflicts(&path_refs)?;
 
-    let flags = if key_rec.is_some() {
-        LUOPACK_FLAG_ENCRYPTED
-    } else {
-        0
-    };
     let mut entry_table_len: u64 = 0;
     let mut total_payload_len: u64 = 0;
     for p in &pending {
@@ -904,13 +775,8 @@ fn pack_dir_write_with_options(
         entry_table_len = entry_table_len
             .checked_add(rec_len)
             .ok_or(LuopackError::IntegerOverflow("entry table length"))?;
-        let stored_entry_len = if key_rec.is_some() {
-            encrypted_entry_len(p.expected_len)?
-        } else {
-            p.expected_len
-        };
         total_payload_len = total_payload_len
-            .checked_add(stored_entry_len)
+            .checked_add(p.expected_len)
             .ok_or(LuopackError::IntegerOverflow("total payload length"))?;
     }
     if entry_table_len > MAX_ENTRY_TABLE_LEN {
@@ -931,50 +797,36 @@ fn pack_dir_write_with_options(
     let mut buf = vec![0u8; IO_CHUNK_BYTES];
     let mut entries = Vec::with_capacity(pending.len());
     let mut payload_offset: u64 = 0;
-    for (idx, p) in pending.into_iter().enumerate() {
-        let entry_idx = u32::try_from(idx)
-            .map_err(|_| LuopackError::LimitExceeded("entry index overflows u32".into()))?;
+    for p in pending {
         let (mut src_file, parent_holder, leaf_c) =
             open_rel_regular_file_with_parent(root_fd.as_raw_fd(), &p.rel_path)?;
 
-        let (stored_len, payload_sha256) = if let Some(kr) = key_rec {
-            let (slen, _plen, sha) = encrypt_entry_stream(
-                &mut src_file,
-                dst,
-                entry_idx,
-                kr,
-                None,
-                Some((&p.rel_path, p.expected_len)),
-            )?;
-            (slen, sha)
-        } else {
-            let mut entry_hasher = Sha256::new();
-            let mut copied: u64 = 0;
-            loop {
-                let n = src_file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                copied = copied
-                    .checked_add(n as u64)
-                    .ok_or(LuopackError::IntegerOverflow("copied payload bytes"))?;
-                if copied > p.expected_len {
-                    return Err(LuopackError::InvalidManifest(format!(
-                        "source file '{}' grew while packing (expected {} bytes)",
-                        p.rel_path, p.expected_len
-                    )));
-                }
-                entry_hasher.update(&buf[..n]);
-                dst.write_all(&buf[..n])?;
+        let mut entry_hasher = Sha256::new();
+        let mut copied: u64 = 0;
+        loop {
+            let n = src_file.read(&mut buf)?;
+            if n == 0 {
+                break;
             }
-            if copied != p.expected_len {
+            copied = copied
+                .checked_add(n as u64)
+                .ok_or(LuopackError::IntegerOverflow("copied payload bytes"))?;
+            if copied > p.expected_len {
                 return Err(LuopackError::InvalidManifest(format!(
-                    "source file '{}' shrank while packing (expected {} bytes, read {copied})",
+                    "source file '{}' grew while packing (expected {} bytes)",
                     p.rel_path, p.expected_len
                 )));
             }
-            (copied, entry_hasher.finalize())
-        };
+            entry_hasher.update(&buf[..n]);
+            dst.write_all(&buf[..n])?;
+        }
+        if copied != p.expected_len {
+            return Err(LuopackError::InvalidManifest(format!(
+                "source file '{}' shrank while packing (expected {} bytes, read {copied})",
+                p.rel_path, p.expected_len
+            )));
+        }
+        let payload_sha256 = entry_hasher.finalize();
 
         drop(src_file);
         if unlink_source {
@@ -994,11 +846,11 @@ fn pack_dir_write_with_options(
             path: p.rel_path,
             mode: p.mode,
             payload_offset,
-            payload_len: stored_len,
+            payload_len: copied,
             payload_sha256,
         });
         payload_offset = payload_offset
-            .checked_add(stored_len)
+            .checked_add(copied)
             .ok_or(LuopackError::IntegerOverflow("payload_offset"))?;
     }
 
@@ -1008,7 +860,7 @@ fn pack_dir_write_with_options(
     let hdr_prefix = build_header_prefix(
         LUOPACK_VERSION,
         entry_count,
-        flags,
+        0,
         0,
         entry_table_len,
         total_payload_len,
@@ -1034,7 +886,7 @@ fn pack_dir_write_with_options(
     Ok(PackSummary {
         version: LUOPACK_VERSION,
         entry_count,
-        flags,
+        flags: 0,
         entry_table_len,
         total_payload_len,
         archive_len,
@@ -1045,7 +897,7 @@ fn pack_dir_write_with_options(
 }
 
 fn pack_dir_write(src_dir: &Path, dst: &mut File) -> Result<PackSummary, LuopackError> {
-    pack_dir_write_with_options(src_dir, dst, false, None)
+    pack_dir_write_with_options(src_dir, dst, false)
 }
 
 /// Pack all regular files recursively under `src_dir` into a seekable `dst` `File`
@@ -1056,29 +908,15 @@ pub fn pack_dir_to_file(src_dir: &Path, dst: &mut File) -> Result<PackSummary, L
     Ok(summary)
 }
 
-/// Pack `src_dir` into a fresh Linux `memfd` with configurable sealing (`--unsealed`),
-/// per-file source unlinking (`--unlink-source`), and chunked RFC 8439 ChaCha20-Poly1305
-/// ephemeral-key encryption (`--ephemeral-key`).
+/// Pack `src_dir` into a fresh Linux `memfd` with configurable sealing (`--unsealed`)
+/// and per-file source unlinking (`--unlink-source`).
 pub fn pack_dir_to_memfd_with_options(
     src_dir: &Path,
     memfd_name: &str,
     opts: PackDirOptions,
-) -> Result<(File, Option<File>, PackSummary), LuopackError> {
-    let key_rec = if opts.encrypt {
-        Some(EphemeralKeyRecord::generate()?)
-    } else {
-        None
-    };
-    let key_mfd = if let Some(ref kr) = key_rec {
-        Some(kr.write_to_new_memfd(&format!("{memfd_name}-key"))?)
-    } else {
-        None
-    };
-
+) -> Result<(File, PackSummary), LuopackError> {
     let mut mfd = create_memfd(memfd_name)?;
-    let mut summary =
-        pack_dir_write_with_options(src_dir, &mut mfd, opts.unlink_source, key_rec.as_ref())?;
-    drop(key_rec);
+    let mut summary = pack_dir_write_with_options(src_dir, &mut mfd, opts.unlink_source)?;
 
     if opts.seal {
         seal_memfd_immutable(&mfd)?;
@@ -1091,7 +929,7 @@ pub fn pack_dir_to_memfd_with_options(
         }
     }
     summary.archive_sha256 = hash_file_whole(&mut mfd, summary.archive_len)?;
-    Ok((mfd, key_mfd, summary))
+    Ok((mfd, summary))
 }
 
 /// Pack `src_dir` into a fresh Linux `memfd`, seal it permanently with
@@ -1101,72 +939,47 @@ pub fn pack_dir_to_sealed_memfd(
     src_dir: &Path,
     memfd_name: &str,
 ) -> Result<(File, PackSummary), LuopackError> {
-    let (mfd, _key, summary) =
-        pack_dir_to_memfd_with_options(src_dir, memfd_name, PackDirOptions::default())?;
-    Ok((mfd, summary))
+    pack_dir_to_memfd_with_options(src_dir, memfd_name, PackDirOptions::default())
 }
 
 /// Stream an arbitrary byte source (e.g. `criu-image-streamer capture` over stdin or a pipe)
 /// directly into a single-entry `LUOPACK1` archive named `criu.stream` inside a fresh `memfd`
 /// using a bounded 256 KiB buffer, incremental SHA-256, optional `--max-bytes` ceiling,
-/// optional `--unsealed`, and optional `--ephemeral-key` chunked AEAD. Zero tmpfs intermediate!
+/// and optional `--unsealed`. Zero tmpfs intermediate!
 pub fn pack_stream_to_memfd<R: Read>(
     input: &mut R,
     memfd_name: &str,
     opts: StreamPackOptions,
-) -> Result<(File, Option<File>, PackSummary), LuopackError> {
-    let key_rec = if opts.encrypt {
-        Some(EphemeralKeyRecord::generate()?)
-    } else {
-        None
-    };
-    let key_mfd = if let Some(ref kr) = key_rec {
-        Some(kr.write_to_new_memfd(&format!("{memfd_name}-key"))?)
-    } else {
-        None
-    };
-
+) -> Result<(File, PackSummary), LuopackError> {
     let entry_table_len = (ENTRY_FIXED_LEN + STREAM_ENTRY_NAME.len()) as u64;
     let payload_start = (HEADER_LEN as u64) + entry_table_len;
-    let flags = if opts.encrypt {
-        LUOPACK_FLAG_ENCRYPTED
-    } else {
-        0
-    };
 
     let mut mfd = create_memfd(memfd_name)?;
     mfd.seek(SeekFrom::Start(payload_start))?;
 
-    let (stored_payload_len, payload_sha256) = if let Some(ref kr) = key_rec {
-        let (slen, _plen, sha) =
-            encrypt_entry_stream(input, &mut mfd, 0, kr, opts.max_bytes, None)?;
-        (slen, sha)
-    } else {
-        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-        let mut entry_hasher = Sha256::new();
-        let mut total: u64 = 0;
-        loop {
-            let n = read_chunk_up_to(input, &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let next_total = total
-                .checked_add(n as u64)
-                .ok_or(LuopackError::IntegerOverflow("stream payload bytes"))?;
-            if let Some(limit) = opts.max_bytes
-                && next_total > limit
-            {
-                return Err(LuopackError::LimitExceeded(format!(
-                    "stream payload exceeds --max-bytes ceiling ({next_total} > {limit})"
-                )));
-            }
-            mfd.write_all(&buf[..n])?;
-            entry_hasher.update(&buf[..n]);
-            total = next_total;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut entry_hasher = Sha256::new();
+    let mut stored_payload_len: u64 = 0;
+    loop {
+        let n = read_chunk_up_to(input, &mut buf)?;
+        if n == 0 {
+            break;
         }
-        (total, entry_hasher.finalize())
-    };
-    drop(key_rec);
+        let next_total = stored_payload_len
+            .checked_add(n as u64)
+            .ok_or(LuopackError::IntegerOverflow("stream payload bytes"))?;
+        if let Some(limit) = opts.max_bytes
+            && next_total > limit
+        {
+            return Err(LuopackError::LimitExceeded(format!(
+                "stream payload exceeds --max-bytes ceiling ({next_total} > {limit})"
+            )));
+        }
+        mfd.write_all(&buf[..n])?;
+        entry_hasher.update(&buf[..n]);
+        stored_payload_len = next_total;
+    }
+    let payload_sha256 = entry_hasher.finalize();
 
     let archive_len = payload_start
         .checked_add(stored_payload_len)
@@ -1182,7 +995,7 @@ pub fn pack_stream_to_memfd<R: Read>(
     let hdr_prefix = build_header_prefix(
         LUOPACK_VERSION,
         1,
-        flags,
+        0,
         0,
         entry_table_len,
         stored_payload_len,
@@ -1219,7 +1032,7 @@ pub fn pack_stream_to_memfd<R: Read>(
     let summary = PackSummary {
         version: LUOPACK_VERSION,
         entry_count: 1,
-        flags,
+        flags: 0,
         entry_table_len,
         total_payload_len: stored_payload_len,
         archive_len,
@@ -1227,7 +1040,7 @@ pub fn pack_stream_to_memfd<R: Read>(
         archive_sha256,
         entries,
     };
-    Ok((mfd, key_mfd, summary))
+    Ok((mfd, summary))
 }
 
 /// Pack `src_dir` atomically into a local archive file at `out_archive` (staging via `0600`
@@ -1376,13 +1189,6 @@ impl<'a> ArchiveReader<'a> {
             written += take;
             Ok(())
         })
-    }
-
-    fn punch_if_due(&mut self, puncher: &mut HolePunchTracker) -> Result<(), LuopackError> {
-        if let Self::PlainFile { file, pos, .. } = self {
-            puncher.advance(file, *pos)?;
-        }
-        Ok(())
     }
 
     fn punch_remaining(&mut self, puncher: &mut HolePunchTracker) -> Result<(), LuopackError> {
@@ -1588,7 +1394,7 @@ fn verify_reader(reader: &mut ArchiveReader<'_>) -> Result<PackSummary, LuopackE
     if version != LUOPACK_VERSION {
         return Err(LuopackError::UnsupportedVersion(version));
     }
-    if (flags & !LUOPACK_FLAG_ENCRYPTED) != 0 || reserved != 0 {
+    if flags != 0 || reserved != 0 {
         return Err(LuopackError::UnsupportedFlags { flags, reserved });
     }
     if entry_count > MAX_ENTRY_COUNT {
@@ -1921,141 +1727,18 @@ fn ensure_parent_dir(
     })
 }
 
-fn decrypt_entry_stream<W: Write>(
-    reader: &mut ArchiveReader<'_>,
-    entry_idx: u32,
-    entry: &EntryMeta,
-    key_rec: &EphemeralKeyRecord,
-    puncher: &mut HolePunchTracker,
-    output: &mut W,
-) -> Result<u64, LuopackError> {
-    let expected_stored_len = entry.payload_len;
-    let expected_sha256 = &entry.payload_sha256;
-    let context = entry.path.as_str();
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-    let mut remaining = expected_stored_len;
-    let mut ctr: u64 = 0;
-    let mut plain_total: u64 = 0;
-    let mut saw_final = false;
-    let mut entry_hasher = Sha256::new();
-
-    while remaining > 0 {
-        if saw_final {
-            zeroize_bytes(&mut buf);
-            return Err(LuopackError::TrailingData {
-                expected: expected_stored_len - remaining,
-                actual: expected_stored_len,
-            });
-        }
-        if remaining < AEAD_FRAME_OVERHEAD {
-            zeroize_bytes(&mut buf);
-            return Err(LuopackError::Truncated {
-                expected: expected_stored_len + (AEAD_FRAME_OVERHEAD - remaining),
-                actual: expected_stored_len,
-            });
-        }
-        let mut len_le = [0u8; 4];
-        reader.read_exact_bytes(&mut len_le)?;
-        entry_hasher.update(&len_le);
-        remaining -= 4;
-
-        let chunk_len = u32::from_le_bytes(len_le) as usize;
-        if chunk_len > STREAM_CHUNK_BYTES {
-            zeroize_bytes(&mut buf);
-            return Err(LuopackError::LimitExceeded(format!(
-                "{context} AEAD chunk length {chunk_len} exceeds STREAM_CHUNK_BYTES ({STREAM_CHUNK_BYTES})"
-            )));
-        }
-        let need = (chunk_len as u64) + (TAG_LEN as u64);
-        if need > remaining {
-            zeroize_bytes(&mut buf);
-            return Err(LuopackError::Truncated {
-                expected: expected_stored_len + (need - remaining),
-                actual: expected_stored_len,
-            });
-        }
-        if chunk_len > 0 {
-            reader.read_exact_bytes(&mut buf[..chunk_len])?;
-            entry_hasher.update(&buf[..chunk_len]);
-            remaining -= chunk_len as u64;
-        }
-        let mut tag = [0u8; TAG_LEN];
-        reader.read_exact_bytes(&mut tag)?;
-        entry_hasher.update(&tag);
-        remaining -= TAG_LEN as u64;
-
-        let is_final = chunk_len == 0;
-        let nonce = derive_chunk_nonce(key_rec.base_nonce(), entry_idx, ctr);
-        let aad = build_chunk_aad(entry_idx, ctr, is_final);
-        if !aead_decrypt_in_place(key_rec.key(), &nonce, &aad, &mut buf[..chunk_len], &tag) {
-            zeroize_bytes(&mut buf);
-            return Err(LuopackError::ChecksumMismatch {
-                context: format!("{context} AEAD chunk #{ctr}"),
-                expected: [0u8; 32],
-                actual: [0u8; 32],
-            });
-        }
-        if is_final {
-            saw_final = true;
-        } else {
-            output.write_all(&buf[..chunk_len])?;
-            plain_total = plain_total
-                .checked_add(chunk_len as u64)
-                .ok_or(LuopackError::IntegerOverflow("decrypted plaintext bytes"))?;
-        }
-        ctr = ctr
-            .checked_add(1)
-            .ok_or(LuopackError::IntegerOverflow("AEAD chunk counter"))?;
-        reader.punch_if_due(puncher)?;
-    }
-
-    zeroize_bytes(&mut buf);
-    if !saw_final {
-        return Err(LuopackError::Truncated {
-            expected: expected_stored_len + AEAD_FRAME_OVERHEAD,
-            actual: expected_stored_len,
-        });
-    }
-    let actual_sha = entry_hasher.finalize();
-    if actual_sha != *expected_sha256 {
-        return Err(LuopackError::ChecksumMismatch {
-            context: format!("extract verification of '{context}'"),
-            expected: *expected_sha256,
-            actual: actual_sha,
-        });
-    }
-    Ok(plain_total)
-}
-
-fn check_encryption_flag_match(flags: u32, expect_encrypted: bool) -> Result<(), LuopackError> {
-    let is_enc = (flags & LUOPACK_FLAG_ENCRYPTED) != 0;
-    if is_enc && !expect_encrypted {
-        return Err(LuopackError::InvalidManifest(
-            "archive is encrypted (LUOPACK_FLAG_ENCRYPTED); pass --ephemeral-key".to_string(),
-        ));
-    }
-    if !is_enc && expect_encrypted {
-        return Err(LuopackError::InvalidManifest(
-            "archive is plaintext (flags=0) but --ephemeral-key was supplied".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 /// Pre-flight check and full SHA-256 verification before extracting a directory archive.
 /// Safe to run BEFORE `LIVEUPDATE_SESSION_FINISH` in `--punch-hole` mode (O(1) RAM).
 pub fn preflight_unpack_dir(
     src: &mut File,
     out_dir: &Path,
     punch_hole_enabled: bool,
-    expect_encrypted: bool,
 ) -> Result<PackSummary, LuopackError> {
     if punch_hole_enabled {
         ensure_unsealed_for_punch_hole(src)?;
     }
     let mut reader = ArchiveReader::from_file(src)?;
     let summary = verify_reader(&mut reader)?;
-    check_encryption_flag_match(summary.flags, expect_encrypted)?;
 
     // If `out_dir` already exists, verify no symlink/type collisions BEFORE session finish.
     let clean = strip_trailing_slashes(out_dir);
@@ -2079,15 +1762,14 @@ pub fn preflight_unpack_dir(
     Ok(summary)
 }
 
-/// Extract an already-preflighted `LUOPACK1` archive into `out_dir` with optional AEAD
-/// decryption and 8 MiB streaming hole-punching (`--punch-hole`).
+/// Extract an already-preflighted `LUOPACK1` archive into `out_dir` with optional
+/// 8 MiB streaming hole-punching (`--punch-hole`).
 pub fn extract_verified_dir(
     src: &mut File,
     summary: &PackSummary,
     out_dir: &Path,
-    opts: UnpackOptions<'_>,
+    opts: UnpackOptions,
 ) -> Result<(), LuopackError> {
-    check_encryption_flag_match(summary.flags, opts.key.is_some())?;
     if opts.punch_hole {
         ensure_unsealed_for_punch_hole(src)?;
     }
@@ -2104,8 +1786,6 @@ pub fn extract_verified_dir(
         .ok_or(LuopackError::IntegerOverflow("payload_start"))?;
 
     for (idx, entry) in summary.entries.iter().enumerate() {
-        let entry_idx = u32::try_from(idx)
-            .map_err(|_| LuopackError::LimitExceeded("entry index overflows u32".into()))?;
         let (parent_holder, leaf) = ensure_parent_dir(root_dir.as_raw_fd(), &entry.path)?;
         let parent_fd = parent_holder
             .as_ref()
@@ -2134,30 +1814,19 @@ pub fn extract_verified_dir(
             .ok_or(LuopackError::IntegerOverflow("entry payload start"))?;
         reader.seek_to(entry_start)?;
 
-        if let Some(key_rec) = opts.key {
-            let _ = decrypt_entry_stream(
-                &mut reader,
-                entry_idx,
-                entry,
-                key_rec,
-                &mut puncher,
-                &mut tmp_file,
-            )?;
-        } else {
-            let mut write_hasher = Sha256::new();
-            reader.stream_range_with_punch(entry.payload_len, &mut puncher, |chunk| {
-                write_hasher.update(chunk);
-                tmp_file.write_all(chunk)?;
-                Ok(())
-            })?;
-            let written_sha = write_hasher.finalize();
-            if written_sha != entry.payload_sha256 {
-                return Err(LuopackError::ChecksumMismatch {
-                    context: format!("extract verification of '{}'", entry.path),
-                    expected: entry.payload_sha256,
-                    actual: written_sha,
-                });
-            }
+        let mut write_hasher = Sha256::new();
+        reader.stream_range_with_punch(entry.payload_len, &mut puncher, |chunk| {
+            write_hasher.update(chunk);
+            tmp_file.write_all(chunk)?;
+            Ok(())
+        })?;
+        let written_sha = write_hasher.finalize();
+        if written_sha != entry.payload_sha256 {
+            return Err(LuopackError::ChecksumMismatch {
+                context: format!("extract verification of '{}'", entry.path),
+                expected: entry.payload_sha256,
+                actual: written_sha,
+            });
         }
 
         let target_mode = match opts.mode {
@@ -2179,14 +1848,13 @@ pub fn extract_verified_dir(
     Ok(())
 }
 
-/// Verify and extract a `LUOPACK1` archive from `src` with full options (mode, `--punch-hole`,
-/// and optional `--ephemeral-key`).
+/// Verify and extract a `LUOPACK1` archive from `src` with full options (mode and `--punch-hole`).
 pub fn unpack_memfd_to_dir_with_options(
     src: &mut File,
     out_dir: &Path,
-    opts: UnpackOptions<'_>,
+    opts: UnpackOptions,
 ) -> Result<PackSummary, LuopackError> {
-    let summary = preflight_unpack_dir(src, out_dir, opts.punch_hole, opts.key.is_some())?;
+    let summary = preflight_unpack_dir(src, out_dir, opts.punch_hole)?;
     extract_verified_dir(src, &summary, out_dir, opts)?;
     Ok(summary)
 }
@@ -2205,7 +1873,6 @@ pub fn unpack_file_to_dir(
         UnpackOptions {
             mode,
             punch_hole: false,
-            key: None,
         },
     )
 }
@@ -2226,14 +1893,12 @@ pub fn unpack_archive_path_to_dir(
 pub fn preflight_unpack_stream(
     src: &mut File,
     punch_hole_enabled: bool,
-    expect_encrypted: bool,
 ) -> Result<PackSummary, LuopackError> {
     if punch_hole_enabled {
         ensure_unsealed_for_punch_hole(src)?;
     }
     let mut reader = ArchiveReader::from_file(src)?;
     let summary = verify_reader(&mut reader)?;
-    check_encryption_flag_match(summary.flags, expect_encrypted)?;
     if summary.entry_count != 1 || summary.entries[0].path != STREAM_ENTRY_NAME {
         return Err(LuopackError::InvalidManifest(format!(
             "unpack-stream expects single entry '{STREAM_ENTRY_NAME}', found {} entries",
@@ -2244,16 +1909,13 @@ pub fn preflight_unpack_stream(
 }
 
 /// Stream an already-preflighted single-entry `criu.stream` `LUOPACK1` payload to `output`,
-/// authenticating AEAD chunks if `key` is set and punching holes every 8 MiB if `punch_hole`
-/// is enabled. Returns total plaintext bytes written.
+/// punching holes every 8 MiB if `punch_hole_enabled` is set. Returns total bytes written.
 pub fn extract_verified_stream<W: Write>(
     src: &mut File,
     summary: &PackSummary,
     output: &mut W,
     punch_hole_enabled: bool,
-    key: Option<&EphemeralKeyRecord>,
 ) -> Result<u64, LuopackError> {
-    check_encryption_flag_match(summary.flags, key.is_some())?;
     if punch_hole_enabled {
         ensure_unsealed_for_punch_hole(src)?;
     }
@@ -2271,29 +1933,24 @@ pub fn extract_verified_stream<W: Write>(
     let mut puncher = HolePunchTracker::new(punch_hole_enabled)?;
     reader.seek_to(payload_start)?;
 
-    let plain_bytes = if let Some(key_rec) = key {
-        decrypt_entry_stream(&mut reader, 0, entry, key_rec, &mut puncher, output)?
-    } else {
-        let mut write_hasher = Sha256::new();
-        reader.stream_range_with_punch(entry.payload_len, &mut puncher, |chunk| {
-            write_hasher.update(chunk);
-            output.write_all(chunk)?;
-            Ok(())
-        })?;
-        let written_sha = write_hasher.finalize();
-        if written_sha != entry.payload_sha256 {
-            return Err(LuopackError::ChecksumMismatch {
-                context: format!("extract verification of '{STREAM_ENTRY_NAME}'"),
-                expected: entry.payload_sha256,
-                actual: written_sha,
-            });
-        }
-        entry.payload_len
-    };
+    let mut write_hasher = Sha256::new();
+    reader.stream_range_with_punch(entry.payload_len, &mut puncher, |chunk| {
+        write_hasher.update(chunk);
+        output.write_all(chunk)?;
+        Ok(())
+    })?;
+    let written_sha = write_hasher.finalize();
+    if written_sha != entry.payload_sha256 {
+        return Err(LuopackError::ChecksumMismatch {
+            context: format!("extract verification of '{STREAM_ENTRY_NAME}'"),
+            expected: entry.payload_sha256,
+            actual: written_sha,
+        });
+    }
 
     output.flush()?;
     reader.punch_remaining(&mut puncher)?;
-    Ok(plain_bytes)
+    Ok(entry.payload_len)
 }
 
 /// Atomically extract an already-preflighted `criu.stream` payload to `out_path` via a
@@ -2303,7 +1960,6 @@ pub fn extract_verified_stream_to_path(
     summary: &PackSummary,
     out_path: &Path,
     punch_hole_enabled: bool,
-    key: Option<&EphemeralKeyRecord>,
 ) -> Result<u64, LuopackError> {
     let clean_out = strip_trailing_slashes(out_path);
     let Some(leaf_os) = clean_out.file_name() else {
@@ -2338,8 +1994,7 @@ pub fn extract_verified_stream_to_path(
 
     let (mut tmp_file, tmp_c, mut guard) =
         create_unique_temp_file(parent_fd.as_raw_fd(), 0, false)?;
-    let plain_bytes =
-        extract_verified_stream(src, summary, &mut tmp_file, punch_hole_enabled, key)?;
+    let plain_bytes = extract_verified_stream(src, summary, &mut tmp_file, punch_hole_enabled)?;
     drop(tmp_file);
 
     // SAFETY: `parent_fd` is open and `tmp_c`/`leaf_c` are valid NUL-terminated C strings.
@@ -2363,10 +2018,9 @@ pub fn unpack_stream_from_memfd<W: Write>(
     src: &mut File,
     output: &mut W,
     punch_hole_enabled: bool,
-    key: Option<&EphemeralKeyRecord>,
 ) -> Result<(PackSummary, u64), LuopackError> {
-    let summary = preflight_unpack_stream(src, punch_hole_enabled, key.is_some())?;
-    let plain_bytes = extract_verified_stream(src, &summary, output, punch_hole_enabled, key)?;
+    let summary = preflight_unpack_stream(src, punch_hole_enabled)?;
+    let plain_bytes = extract_verified_stream(src, &summary, output, punch_hole_enabled)?;
     Ok((summary, plain_bytes))
 }
 

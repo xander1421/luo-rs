@@ -16,10 +16,11 @@ compile_error!(
     "luo-rs raw Linux FFI layouts require 64-bit little-endian Linux (x86_64, aarch64, or riscv64)"
 );
 
-pub mod crypto;
 pub mod luopack;
 pub mod sha256;
 
+use core::ptr::write_volatile;
+use core::sync::atomic::{Ordering, compiler_fence};
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -48,11 +49,6 @@ pub const LIVEUPDATE_SESSION_PRESERVE_FD: usize = ioctl_none(LIVEUPDATE_IOCTL_TY
 pub const LIVEUPDATE_SESSION_RETRIEVE_FD: usize = ioctl_none(LIVEUPDATE_IOCTL_TYPE, 0x41);
 pub const LIVEUPDATE_SESSION_FINISH: usize = ioctl_none(LIVEUPDATE_IOCTL_TYPE, 0x42);
 pub const LIVEUPDATE_SESSION_GET_NAME: usize = ioctl_none(LIVEUPDATE_IOCTL_TYPE, 0x43);
-
-#[cfg(target_arch = "x86_64")]
-const SYS_GETRANDOM: isize = 318;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-const SYS_GETRANDOM: isize = 278;
 
 #[cfg(target_arch = "x86_64")]
 const SYS_MEMFD_CREATE: isize = 319;
@@ -97,8 +93,6 @@ pub const O_NOFOLLOW: i32 = 0o400000;
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const MAP_SHARED: i32 = 0x01;
-const MAP_PRIVATE: i32 = 0x02;
-const MAP_ANONYMOUS: i32 = 0x20;
 const MADV_SEQUENTIAL: i32 = 2;
 const MADV_DONTDUMP: i32 = 16;
 const SC_PAGESIZE: i32 = 30;
@@ -729,71 +723,64 @@ pub fn get_dumpable() -> io::Result<i32> {
     Ok(rc)
 }
 
-/// Fill `buf` with cryptographically secure random bytes from Linux `getrandom(2)`.
-pub fn getrandom_bytes(buf: &mut [u8]) -> io::Result<()> {
-    let mut off = 0usize;
-    while off < buf.len() {
-        let rem = &mut buf[off..];
-        // SAFETY: `rem` is a valid mutable byte buffer and `SYS_GETRANDOM` matches the target arch.
-        let rc = unsafe { syscall(SYS_GETRANDOM, rem.as_mut_ptr(), rem.len(), 0usize) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(EINTR) {
-                continue;
+/// Parse a Linux `/proc/cmdline` string and return `true` iff the kernel command line
+/// enables `init_on_free=1` as an exact kernel parameter token before any `--`
+/// separator (honoring Linux `early_param` left-to-right override order and quoted
+/// values). Rejects substring spoofs such as `fooinit_on_free=1` or `init_on_free=10`.
+pub fn cmdline_has_init_on_free(cmdline: &str) -> bool {
+    let mut enabled = false;
+    let bytes = cmdline.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                in_quotes = !in_quotes;
+            } else if b.is_ascii_whitespace() && !in_quotes {
+                break;
             }
-            return Err(err);
+            i += 1;
         }
-        if rc == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "getrandom returned 0 bytes",
-            ));
+        let token = &cmdline[start..i];
+        if token == "--" {
+            break;
         }
-        off += rc as usize;
+        if token == "init_on_free=1" {
+            enabled = true;
+        } else if token.starts_with("init_on_free=") {
+            enabled = false;
+        }
     }
-    Ok(())
+    enabled
 }
 
-/// Allocate a page-rounded anonymous RW mapping excluded from core dumps via `MADV_DONTDUMP`.
-pub(crate) fn mmap_anon_dontdump(min_len: usize) -> io::Result<(*mut u8, usize)> {
-    let page_size = usize::try_from(system_page_size()?)
-        .map_err(|_| io::Error::other("page size exceeds usize"))?;
-    let map_len = min_len
-        .max(1)
-        .checked_add(page_size - 1)
-        .map(|n| n & !(page_size - 1))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "anon mmap length overflow"))?;
-    // SAFETY: Anonymous private mapping with `fd = -1`, `offset = 0`, `map_len > 0`.
-    let ptr = unsafe {
-        mmap(
-            core::ptr::null_mut(),
-            map_len,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        )
+/// Return `true` iff the running Linux kernel was booted with the exact kernel
+/// parameter `init_on_free=1` in `/proc/cmdline` (Linux `mm/mm_init.c` `early_param`,
+/// which zeroes freed pages in `mm/page_alloc.c` and is not exported under
+/// `/sys/kernel/mm`). Fails closed (`false`) if `/proc/cmdline` cannot be read.
+pub fn kernel_init_on_free_enabled() -> bool {
+    let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") else {
+        return false;
     };
-    if ptr == usize::MAX as *mut core::ffi::c_void {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `[ptr, ptr + map_len)` is a page-aligned mapping we just created.
-    if unsafe { madvise(ptr, map_len, MADV_DONTDUMP) } < 0 {
-        let err = io::Error::last_os_error();
-        // SAFETY: Unmapping the just-created mapping on error.
-        let _ = unsafe { munmap(ptr, map_len) };
-        return Err(err);
-    }
-    Ok((ptr.cast::<u8>(), map_len))
+    cmdline_has_init_on_free(&cmdline)
 }
 
-/// Unmap a raw mapping previously created with [`mmap_anon_dontdump`].
-///
-/// # Safety
-/// `ptr` and `len` must match an active mapping not yet unmapped.
-pub(crate) unsafe fn munmap_raw(ptr: *mut u8, len: usize) {
-    // SAFETY: Upheld by caller's safety contract.
-    let _ = unsafe { munmap(ptr.cast::<core::ffi::c_void>(), len) };
+/// Overwrite every byte of `buf` with zeros using volatile writes and a `SeqCst`
+/// compiler fence so dead-store elimination cannot elide wiping before hole-punching.
+fn zeroize_bytes(buf: &mut [u8]) {
+    for slot in buf.iter_mut() {
+        // SAFETY: `slot` is a valid, uniquely borrowed mutable byte inside `buf`.
+        unsafe { write_volatile(slot, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Deallocate backing pages in `[offset, offset + len)` of an unsealed file/memfd while
@@ -827,7 +814,7 @@ pub fn punch_hole<F: AsRawFd>(file: &F, offset: u64, len: u64) -> io::Result<()>
     }
 }
 
-/// Cryptographically shred an unsealed `memfd` in place: overwrite every byte with zeros
+/// Zero and deallocate an unsealed `memfd` in place: overwrite every byte with zeros
 /// via `write_volatile` under `MADV_DONTDUMP`, then deallocate every backing page with
 /// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`.
 pub fn shred_memfd(file: &File) -> io::Result<()> {
@@ -843,7 +830,7 @@ pub fn shred_memfd(file: &File) -> io::Result<()> {
         let mut map = unsafe { MappedMemfd::map(file, off, n, true) }?;
         let _ = map.madvise_dontdump();
         if let Some(slice) = map.as_mut_slice() {
-            crypto::zeroize_bytes(slice);
+            zeroize_bytes(slice);
         }
         drop(map);
         off += n as u64;
@@ -1837,5 +1824,60 @@ mod tests {
         shred_memfd(&f).expect("shred_memfd");
         assert_eq!(f.metadata().unwrap().blocks(), 0);
         assert_eq!(f.metadata().unwrap().len(), 1024 * 1024);
+
+        // Verify MADV_DONTDUMP helper succeeds on a real mapped memfd.
+        // SAFETY: Fresh unshared memfd of length 1 MiB, sole live mapping.
+        let map = unsafe { MappedMemfd::map(&f, 0, 4096, false) }.expect("ro map");
+        map.madvise_dontdump().expect("madvise(MADV_DONTDUMP)");
+    }
+
+    #[test]
+    fn cmdline_has_init_on_free_is_token_exact_and_rejects_spoofs() {
+        // Exact matches at every position and whitespace style.
+        assert!(cmdline_has_init_on_free("init_on_free=1"));
+        assert!(cmdline_has_init_on_free("init_on_free=1 quiet"));
+        assert!(cmdline_has_init_on_free(
+            "root=UUID=abc rw init_on_free=1 kho=on liveupdate=on\n"
+        ));
+        assert!(cmdline_has_init_on_free("quiet\tinit_on_free=1\n"));
+        assert!(cmdline_has_init_on_free("init_on_free=0 init_on_free=1"));
+        assert!(cmdline_has_init_on_free("init_on_free=1 -- init_on_free=0"));
+
+        // Must reject absence, disable, non-exact values, and substring spoofs.
+        for bad in [
+            "",
+            "root=UUID=abc rw kho=on liveupdate=on",
+            "init_on_free=0",
+            "init_on_free=",
+            "init_on_free=y",
+            "init_on_free=on",
+            "init_on_free=true",
+            "fooinit_on_free=1",
+            "my_init_on_free=1",
+            "x=init_on_free=1",
+            "init_on_free=10",
+            "init_on_free=1foo",
+            "init_on_free=1,0",
+            "init_on_free=1 init_on_free=0",
+            "init_on_free=1 init_on_free=10",
+            "quiet -- init_on_free=1",
+            "desc=\"hello init_on_free=1 world\"",
+            "\"init_on_free=1\"",
+            "desc=\"unclosed init_on_free=1",
+        ] {
+            assert!(
+                !cmdline_has_init_on_free(bad),
+                "must reject cmdline: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_init_on_free_enabled_matches_live_proc_cmdline() {
+        let live = std::fs::read_to_string("/proc/cmdline").expect("read /proc/cmdline");
+        assert_eq!(
+            kernel_init_on_free_enabled(),
+            cmdline_has_init_on_free(&live)
+        );
     }
 }

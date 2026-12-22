@@ -1,19 +1,18 @@
 //! `luo-stash`: pack and unpack multi-file directory trees or zero-double-buffer CRIU
 //! streams into a single `LUOPACK1` binary archive stored inside a Linux Live Update
-//! Orchestrator (`LUO`) `memfd` or a local archive file, with optional RFC 8439
-//! ChaCha20-Poly1305 `--ephemeral-key` encryption + instant cryptographic shredding and
-//! 1.0x peak RAM `--unsealed` / `--punch-hole` streaming.
+//! Orchestrator (`LUO`) `memfd` or a local archive file, with 1.0x peak RAM
+//! `--unsealed` / `--punch-hole` streaming and fail-closed `--require-init-on-free`
+//! kernel RAM-hygiene enforcement.
 //!
 //! Subcommands:
-//! - `pack-dir <dir> <session_name> [--fdstore] [--hold] [--barrier] [--unlink-source] [--unsealed] [--ephemeral-key]`
-//! - `unpack-dir <session_name> <out_dir> [--fdstore] [--mode-0600] [--punch-hole] [--no-finish] [--ephemeral-key]`
-//! - `pack-stream <session_name> [--input <path>] [--max-bytes <n>] [--unsealed] [--ephemeral-key] [--fdstore] [--hold] [--barrier]`
-//! - `unpack-stream <session_name> [--output <path>] [--punch-hole] [--no-finish] [--ephemeral-key] [--fdstore]`
+//! - `pack-dir <dir> <session_name> [--fdstore] [--hold] [--barrier] [--unlink-source] [--unsealed] [--require-init-on-free]`
+//! - `unpack-dir <session_name> <out_dir> [--fdstore] [--mode-0600] [--punch-hole] [--no-finish] [--require-init-on-free]`
+//! - `pack-stream <session_name> [--input <path>] [--max-bytes <n>] [--unsealed] [--fdstore] [--hold] [--barrier] [--require-init-on-free]`
+//! - `unpack-stream <session_name> [--output <path>] [--punch-hole] [--no-finish] [--fdstore] [--require-init-on-free]`
 //! - `pack-file <dir> <out_archive>`
 //! - `unpack-file <in_archive> <out_dir> [--mode-0600]`
 //! - `verify-file <in_archive>`
 
-use luo_rs::crypto::{EphemeralKeyRecord, TOKEN_EPHEMERAL_KEY, shred_key_memfd};
 use luo_rs::luopack::{
     ExtractMode, LuopackError, PackDirOptions, PackSummary, StreamPackOptions, TOKEN_LUOPACK1,
     UnpackOptions, extract_verified_dir, extract_verified_stream, extract_verified_stream_to_path,
@@ -22,8 +21,8 @@ use luo_rs::luopack::{
 };
 use luo_rs::sha256::hex;
 use luo_rs::{
-    LiveUpdate, LuoSession, O_NOFOLLOW, sd_fdstore_enabled, sd_notify_barrier, sd_notify_fdstore,
-    sd_notify_fdstore_remove, set_non_dumpable,
+    LiveUpdate, LuoSession, O_NOFOLLOW, kernel_init_on_free_enabled, sd_fdstore_enabled,
+    sd_notify_barrier, sd_notify_fdstore, sd_notify_fdstore_remove, set_non_dumpable,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -37,13 +36,40 @@ const BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "\
 usage:
-  luo-stash pack-dir <dir> <session_name> [--fdstore] [--hold] [--barrier] [--unlink-source] [--unsealed] [--ephemeral-key]
-  luo-stash unpack-dir <session_name> <out_dir> [--fdstore] [--mode-0600] [--punch-hole] [--no-finish] [--ephemeral-key]
-  luo-stash pack-stream <session_name> [--input <path>] [--max-bytes <n>] [--unsealed] [--ephemeral-key] [--fdstore] [--hold] [--barrier]
-  luo-stash unpack-stream <session_name> [--output <path>] [--punch-hole] [--no-finish] [--ephemeral-key] [--fdstore]
+  luo-stash pack-dir <dir> <session_name> [--fdstore] [--hold] [--barrier] [--unlink-source] [--unsealed] [--require-init-on-free]
+  luo-stash unpack-dir <session_name> <out_dir> [--fdstore] [--mode-0600] [--punch-hole] [--no-finish] [--require-init-on-free]
+  luo-stash pack-stream <session_name> [--input <path>] [--max-bytes <n>] [--unsealed] [--fdstore] [--hold] [--barrier] [--require-init-on-free]
+  luo-stash unpack-stream <session_name> [--output <path>] [--punch-hole] [--no-finish] [--fdstore] [--require-init-on-free]
   luo-stash pack-file <dir> <out_archive>
   luo-stash unpack-file <in_archive> <out_dir> [--mode-0600]
   luo-stash verify-file <in_archive>";
+
+enum CliError {
+    Luopack(LuopackError),
+    PolicyRefused(String),
+}
+
+impl From<LuopackError> for CliError {
+    fn from(e: LuopackError) -> Self {
+        Self::Luopack(e)
+    }
+}
+
+impl From<io::Error> for CliError {
+    fn from(e: io::Error) -> Self {
+        Self::Luopack(LuopackError::Io(e))
+    }
+}
+
+fn check_init_on_free(require: bool) -> Result<(), CliError> {
+    if require && !kernel_init_on_free_enabled() {
+        return Err(CliError::PolicyRefused(
+            "--require-init-on-free set, but running kernel /proc/cmdline does not enable init_on_free=1"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
 
 fn print_manifest_entries(summary: &PackSummary) {
     for e in &summary.entries {
@@ -80,23 +106,11 @@ fn require_fdstore_enabled(context: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn hold_forever(sess: LuoSession, mfd: File, key_mfd: Option<File>) -> ! {
-    let _keep = (sess, mfd, key_mfd);
+fn hold_forever(sess: LuoSession, mfd: File) -> ! {
+    let _keep = (sess, mfd);
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
-}
-
-fn preserve_pack_fds(
-    sess: &LuoSession,
-    mfd: &File,
-    key_mfd: Option<&File>,
-) -> Result<(), io::Error> {
-    sess.preserve_fd(mfd, TOKEN_LUOPACK1)?;
-    if let Some(km) = key_mfd {
-        sess.preserve_fd(km, TOKEN_EPHEMERAL_KEY)?;
-    }
-    Ok(())
 }
 
 struct SessionHandoff {
@@ -133,13 +147,12 @@ fn handoff_pack_session(
     inherited: Option<LuoSession>,
     session_name: &str,
     mfd: &File,
-    key_mfd: Option<&File>,
     fdstore: bool,
     barrier: bool,
 ) -> Result<SessionHandoff, LuopackError> {
     if let Some(sess) = inherited {
         let kernel_name = sess.name()?;
-        match preserve_pack_fds(&sess, mfd, key_mfd) {
+        match sess.preserve_fd(mfd, TOKEN_LUOPACK1) {
             Ok(()) => {
                 let b = if barrier {
                     sd_notify_barrier(BARRIER_TIMEOUT)?
@@ -168,7 +181,7 @@ fn handoff_pack_session(
                 let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))?;
                 let fresh =
                     luo.create_session_with_retry(&kernel_name, 100, Duration::from_millis(10))?;
-                preserve_pack_fds(&fresh, mfd, key_mfd)?;
+                fresh.preserve_fd(mfd, TOKEN_LUOPACK1)?;
                 if !sd_notify_fdstore(session_name, &fresh)? {
                     return Err(io::Error::new(
                         io::ErrorKind::NotConnected,
@@ -196,7 +209,7 @@ fn handoff_pack_session(
     } else {
         let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))?;
         let sess = luo.create_session_with_retry(session_name, 100, Duration::from_millis(10))?;
-        preserve_pack_fds(&sess, mfd, key_mfd)?;
+        sess.preserve_fd(mfd, TOKEN_LUOPACK1)?;
         let (stored, barrier_ok) = if fdstore {
             require_fdstore_enabled("pack --fdstore")?;
             if !sd_notify_fdstore(session_name, &sess)? {
@@ -244,27 +257,19 @@ fn finish_and_cleanup_session(
     session_name: &str,
     externally_owned: bool,
     fdstore: bool,
-    key_mfd: Option<File>,
-) -> Result<(bool, bool), LuopackError> {
+) -> Result<bool, LuopackError> {
     sess.finish()?;
     drop(sess);
-
-    let mut key_shredded = false;
-    if let Some(km) = key_mfd {
-        shred_key_memfd(&km)?;
-        drop(km);
-        key_shredded = true;
-    }
 
     let mut fdstore_removed = false;
     if (externally_owned || fdstore) && sd_notify_fdstore_remove(session_name)? {
         fdstore_removed = true;
         let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
     }
-    Ok((fdstore_removed, key_shredded))
+    Ok(fdstore_removed)
 }
 
-fn cmd_pack_dir(args: &[String]) -> Result<(), LuopackError> {
+fn cmd_pack_dir(args: &[String]) -> Result<(), CliError> {
     if args.len() < 2 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into());
     }
@@ -273,6 +278,7 @@ fn cmd_pack_dir(args: &[String]) -> Result<(), LuopackError> {
     let mut fdstore = false;
     let mut hold = false;
     let mut barrier = false;
+    let mut require_init_on_free = false;
     let mut opts = PackDirOptions::default();
 
     for flag in &args[2..] {
@@ -282,7 +288,7 @@ fn cmd_pack_dir(args: &[String]) -> Result<(), LuopackError> {
             "--barrier" => barrier = true,
             "--unlink-source" => opts.unlink_source = true,
             "--unsealed" => opts.seal = false,
-            "--ephemeral-key" => opts.encrypt = true,
+            "--require-init-on-free" => require_init_on_free = true,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -293,26 +299,20 @@ fn cmd_pack_dir(args: &[String]) -> Result<(), LuopackError> {
         }
     }
 
+    check_init_on_free(require_init_on_free)?;
+
     let inherited = precheck_pack_ownership(session_name, fdstore, hold)?;
     let memfd_name = format!("luopack1-{session_name}");
-    let (mfd, key_mfd, summary) = pack_dir_to_memfd_with_options(dir, &memfd_name, opts)?;
-    let handoff = handoff_pack_session(
-        inherited,
-        session_name,
-        &mfd,
-        key_mfd.as_ref(),
-        fdstore,
-        barrier,
-    )?;
+    let (mfd, summary) = pack_dir_to_memfd_with_options(dir, &memfd_name, opts)?;
+    let handoff = handoff_pack_session(inherited, session_name, &mfd, fdstore, barrier)?;
 
     let kernel_name = handoff.sess.name()?;
     println!(
-        "LUOPACK1 action=pack-dir session={kernel_name} via={} fdstore={} barrier={} hold={hold} sealed={} encrypted={} unlink_source={} entries={} payload_bytes={} archive_bytes={} manifest_sha256={} archive_sha256={}",
+        "LUOPACK1 action=pack-dir session={kernel_name} via={} fdstore={} barrier={} hold={hold} sealed={} unlink_source={} entries={} payload_bytes={} archive_bytes={} manifest_sha256={} archive_sha256={}",
         handoff.source,
         handoff.stored,
         handoff.barrier_ok,
         opts.seal,
-        opts.encrypt,
         opts.unlink_source,
         summary.entry_count,
         summary.total_payload_len,
@@ -324,12 +324,12 @@ fn cmd_pack_dir(args: &[String]) -> Result<(), LuopackError> {
     let _ = io::stdout().flush();
 
     if hold {
-        hold_forever(handoff.sess, mfd, key_mfd);
+        hold_forever(handoff.sess, mfd);
     }
     Ok(())
 }
 
-fn cmd_unpack_dir(args: &[String]) -> Result<(), LuopackError> {
+fn cmd_unpack_dir(args: &[String]) -> Result<(), CliError> {
     if args.len() < 2 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into());
     }
@@ -339,7 +339,7 @@ fn cmd_unpack_dir(args: &[String]) -> Result<(), LuopackError> {
     let mut mode = ExtractMode::PreserveClamped;
     let mut punch_hole = false;
     let mut no_finish = false;
-    let mut ephemeral_key = false;
+    let mut require_init_on_free = false;
 
     for flag in &args[2..] {
         match flag.as_str() {
@@ -347,7 +347,7 @@ fn cmd_unpack_dir(args: &[String]) -> Result<(), LuopackError> {
             "--mode-0600" => mode = ExtractMode::Force0600,
             "--punch-hole" => punch_hole = true,
             "--no-finish" => no_finish = true,
-            "--ephemeral-key" => ephemeral_key = true,
+            "--require-init-on-free" => require_init_on_free = true,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -366,28 +366,21 @@ fn cmd_unpack_dir(args: &[String]) -> Result<(), LuopackError> {
         .into());
     }
 
+    check_init_on_free(require_init_on_free)?;
+
     let (sess, source, externally_owned) = acquire_incoming_session(session_name)?;
     let kernel_name = sess.name()?;
     let owned = sess.retrieve_fd(TOKEN_LUOPACK1)?;
     let mut mfd = File::from(owned);
 
-    let (key_mfd, key_rec) = if ephemeral_key {
-        let km = File::from(sess.retrieve_fd(TOKEN_EPHEMERAL_KEY)?);
-        let rec = EphemeralKeyRecord::read_from_memfd(&km)?;
-        (Some(km), Some(rec))
-    } else {
-        (None, None)
-    };
-
     // Always verify header, manifest, every entry SHA-256, and out_dir preflight BEFORE
     // calling SESSION_FINISH or writing any files.
-    let summary = preflight_unpack_dir(&mut mfd, out_dir, punch_hole, ephemeral_key)?;
+    let summary = preflight_unpack_dir(&mut mfd, out_dir, punch_hole)?;
 
-    let (finished, fdstore_removed, key_shredded) = if punch_hole {
+    let (finished, fdstore_removed) = if punch_hole {
         // Finish session up-front so Linux memfd_luo unfreezes the unsealed memfd for
-        // 8 MiB hole-punching (1.0x peak RAM) and immediately shred the key-memfd.
-        let (removed, shredded) =
-            finish_and_cleanup_session(sess, session_name, externally_owned, fdstore, key_mfd)?;
+        // 8 MiB hole-punching (1.0x peak RAM).
+        let removed = finish_and_cleanup_session(sess, session_name, externally_owned, fdstore)?;
         extract_verified_dir(
             &mut mfd,
             &summary,
@@ -395,14 +388,13 @@ fn cmd_unpack_dir(args: &[String]) -> Result<(), LuopackError> {
             UnpackOptions {
                 mode,
                 punch_hole: true,
-                key: key_rec.as_ref(),
             },
         )?;
         drop(mfd);
-        (true, removed, shredded)
+        (true, removed)
     } else {
-        // Safe-rollback mode: complete full extraction BEFORE finishing session or
-        // shredding key-memfd, so any error leaves the session intact for caller rollback.
+        // Safe-rollback mode: complete full extraction BEFORE finishing session,
+        // so any error leaves the session intact for caller rollback.
         extract_verified_dir(
             &mut mfd,
             &summary,
@@ -410,23 +402,20 @@ fn cmd_unpack_dir(args: &[String]) -> Result<(), LuopackError> {
             UnpackOptions {
                 mode,
                 punch_hole: false,
-                key: key_rec.as_ref(),
             },
         )?;
         drop(mfd);
         if no_finish {
-            drop(key_mfd);
-            (false, false, false)
+            (false, false)
         } else {
-            let (removed, shredded) =
-                finish_and_cleanup_session(sess, session_name, externally_owned, fdstore, key_mfd)?;
-            (true, removed, shredded)
+            let removed =
+                finish_and_cleanup_session(sess, session_name, externally_owned, fdstore)?;
+            (true, removed)
         }
     };
-    drop(key_rec);
 
     println!(
-        "LUOPACK1 action=unpack-dir session={kernel_name} via={source} finished={finished} fdstore_removed={fdstore_removed} punch_hole={punch_hole} key_shredded={key_shredded} entries={} payload_bytes={} archive_bytes={} manifest_sha256={} archive_sha256={}",
+        "LUOPACK1 action=unpack-dir session={kernel_name} via={source} finished={finished} fdstore_removed={fdstore_removed} punch_hole={punch_hole} entries={} payload_bytes={} archive_bytes={} manifest_sha256={} archive_sha256={}",
         summary.entry_count,
         summary.total_payload_len,
         summary.archive_len,
@@ -437,7 +426,7 @@ fn cmd_unpack_dir(args: &[String]) -> Result<(), LuopackError> {
     Ok(())
 }
 
-fn cmd_pack_stream(args: &[String]) -> Result<(), LuopackError> {
+fn cmd_pack_stream(args: &[String]) -> Result<(), CliError> {
     if args.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into());
     }
@@ -446,6 +435,7 @@ fn cmd_pack_stream(args: &[String]) -> Result<(), LuopackError> {
     let mut fdstore = false;
     let mut hold = false;
     let mut barrier = false;
+    let mut require_init_on_free = false;
     let mut opts = StreamPackOptions::default();
 
     let mut idx = 1usize;
@@ -472,10 +462,10 @@ fn cmd_pack_stream(args: &[String]) -> Result<(), LuopackError> {
                 opts.max_bytes = Some(limit);
             }
             "--unsealed" => opts.seal = false,
-            "--ephemeral-key" => opts.encrypt = true,
             "--fdstore" => fdstore = true,
             "--hold" => hold = true,
             "--barrier" => barrier = true,
+            "--require-init-on-free" => require_init_on_free = true,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -487,9 +477,11 @@ fn cmd_pack_stream(args: &[String]) -> Result<(), LuopackError> {
         idx += 1;
     }
 
+    check_init_on_free(require_init_on_free)?;
+
     let inherited = precheck_pack_ownership(session_name, fdstore, hold)?;
     let memfd_name = format!("luopack1-stream-{session_name}");
-    let (mfd, key_mfd, summary) = if let Some(ref path) = input_path {
+    let (mfd, summary) = if let Some(ref path) = input_path {
         let mut f = OpenOptions::new()
             .read(true)
             .custom_flags(O_NOFOLLOW)
@@ -501,23 +493,15 @@ fn cmd_pack_stream(args: &[String]) -> Result<(), LuopackError> {
         pack_stream_to_memfd(&mut locked, &memfd_name, opts)?
     };
 
-    let handoff = handoff_pack_session(
-        inherited,
-        session_name,
-        &mfd,
-        key_mfd.as_ref(),
-        fdstore,
-        barrier,
-    )?;
+    let handoff = handoff_pack_session(inherited, session_name, &mfd, fdstore, barrier)?;
 
     let kernel_name = handoff.sess.name()?;
     println!(
-        "LUOPACK1 action=pack-stream session={kernel_name} via={} fdstore={} barrier={} hold={hold} sealed={} encrypted={} payload_bytes={} archive_bytes={} manifest_sha256={} archive_sha256={}",
+        "LUOPACK1 action=pack-stream session={kernel_name} via={} fdstore={} barrier={} hold={hold} sealed={} payload_bytes={} archive_bytes={} manifest_sha256={} archive_sha256={}",
         handoff.source,
         handoff.stored,
         handoff.barrier_ok,
         opts.seal,
-        opts.encrypt,
         summary.total_payload_len,
         summary.archive_len,
         hex(&summary.manifest_sha256),
@@ -526,12 +510,12 @@ fn cmd_pack_stream(args: &[String]) -> Result<(), LuopackError> {
     let _ = io::stdout().flush();
 
     if hold {
-        hold_forever(handoff.sess, mfd, key_mfd);
+        hold_forever(handoff.sess, mfd);
     }
     Ok(())
 }
 
-fn cmd_unpack_stream(args: &[String]) -> Result<(), LuopackError> {
+fn cmd_unpack_stream(args: &[String]) -> Result<(), CliError> {
     if args.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into());
     }
@@ -539,8 +523,8 @@ fn cmd_unpack_stream(args: &[String]) -> Result<(), LuopackError> {
     let mut output_path: Option<PathBuf> = None;
     let mut punch_hole = false;
     let mut no_finish = false;
-    let mut ephemeral_key = false;
     let mut fdstore = false;
+    let mut require_init_on_free = false;
 
     let mut idx = 1usize;
     while idx < args.len() {
@@ -554,8 +538,8 @@ fn cmd_unpack_stream(args: &[String]) -> Result<(), LuopackError> {
             }
             "--punch-hole" => punch_hole = true,
             "--no-finish" => no_finish = true,
-            "--ephemeral-key" => ephemeral_key = true,
             "--fdstore" => fdstore = true,
+            "--require-init-on-free" => require_init_on_free = true,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -575,53 +559,44 @@ fn cmd_unpack_stream(args: &[String]) -> Result<(), LuopackError> {
         .into());
     }
 
+    check_init_on_free(require_init_on_free)?;
+
     let (sess, source, externally_owned) = acquire_incoming_session(session_name)?;
     let kernel_name = sess.name()?;
     let owned = sess.retrieve_fd(TOKEN_LUOPACK1)?;
     let mut mfd = File::from(owned);
 
-    let (key_mfd, key_rec) = if ephemeral_key {
-        let km = File::from(sess.retrieve_fd(TOKEN_EPHEMERAL_KEY)?);
-        let rec = EphemeralKeyRecord::read_from_memfd(&km)?;
-        (Some(km), Some(rec))
-    } else {
-        (None, None)
-    };
-
-    let summary = preflight_unpack_stream(&mut mfd, punch_hole, ephemeral_key)?;
+    let summary = preflight_unpack_stream(&mut mfd, punch_hole)?;
 
     let emit_stream = |mfd: &mut File, do_punch: bool| -> Result<u64, LuopackError> {
         if let Some(ref out_p) = output_path {
-            extract_verified_stream_to_path(mfd, &summary, out_p, do_punch, key_rec.as_ref())
+            extract_verified_stream_to_path(mfd, &summary, out_p, do_punch)
         } else {
             let stdout = io::stdout();
             let mut locked = stdout.lock();
-            extract_verified_stream(mfd, &summary, &mut locked, do_punch, key_rec.as_ref())
+            extract_verified_stream(mfd, &summary, &mut locked, do_punch)
         }
     };
 
-    let (plain_bytes, finished, fdstore_removed, key_shredded) = if punch_hole {
-        let (removed, shredded) =
-            finish_and_cleanup_session(sess, session_name, externally_owned, fdstore, key_mfd)?;
+    let (plain_bytes, finished, fdstore_removed) = if punch_hole {
+        let removed = finish_and_cleanup_session(sess, session_name, externally_owned, fdstore)?;
         let written = emit_stream(&mut mfd, true)?;
         drop(mfd);
-        (written, true, removed, shredded)
+        (written, true, removed)
     } else {
         let written = emit_stream(&mut mfd, false)?;
         drop(mfd);
         if no_finish {
-            drop(key_mfd);
-            (written, false, false, false)
+            (written, false, false)
         } else {
-            let (removed, shredded) =
-                finish_and_cleanup_session(sess, session_name, externally_owned, fdstore, key_mfd)?;
-            (written, true, removed, shredded)
+            let removed =
+                finish_and_cleanup_session(sess, session_name, externally_owned, fdstore)?;
+            (written, true, removed)
         }
     };
-    drop(key_rec);
 
     let status_line = format!(
-        "LUOPACK1 action=unpack-stream session={kernel_name} via={source} finished={finished} fdstore_removed={fdstore_removed} punch_hole={punch_hole} key_shredded={key_shredded} stream_bytes={plain_bytes} payload_bytes={} archive_bytes={} manifest_sha256={} archive_sha256={}",
+        "LUOPACK1 action=unpack-stream session={kernel_name} via={source} finished={finished} fdstore_removed={fdstore_removed} punch_hole={punch_hole} stream_bytes={plain_bytes} payload_bytes={} archive_bytes={} manifest_sha256={} archive_sha256={}",
         summary.total_payload_len,
         summary.archive_len,
         hex(&summary.manifest_sha256),
@@ -636,7 +611,7 @@ fn cmd_unpack_stream(args: &[String]) -> Result<(), LuopackError> {
     Ok(())
 }
 
-fn cmd_pack_file(args: &[String]) -> Result<(), LuopackError> {
+fn cmd_pack_file(args: &[String]) -> Result<(), CliError> {
     if args.len() != 2 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into());
     }
@@ -653,7 +628,7 @@ fn cmd_pack_file(args: &[String]) -> Result<(), LuopackError> {
     Ok(())
 }
 
-fn cmd_unpack_file(args: &[String]) -> Result<(), LuopackError> {
+fn cmd_unpack_file(args: &[String]) -> Result<(), CliError> {
     if args.len() < 2 || args.len() > 3 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into());
     }
@@ -683,7 +658,7 @@ fn cmd_unpack_file(args: &[String]) -> Result<(), LuopackError> {
     Ok(())
 }
 
-fn cmd_verify_file(args: &[String]) -> Result<(), LuopackError> {
+fn cmd_verify_file(args: &[String]) -> Result<(), CliError> {
     if args.len() != 1 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into());
     }
@@ -700,7 +675,7 @@ fn cmd_verify_file(args: &[String]) -> Result<(), LuopackError> {
     Ok(())
 }
 
-fn run() -> Result<(), LuopackError> {
+fn run() -> Result<(), CliError> {
     // RAM hardening: disable core dumps and non-privileged ptrace attachment immediately.
     set_non_dumpable()?;
 
@@ -727,7 +702,11 @@ fn run() -> Result<(), LuopackError> {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+        Err(CliError::PolicyRefused(msg)) => {
+            eprintln!("LUO-STASH REFUSED: {msg}");
+            ExitCode::from(2)
+        }
+        Err(CliError::Luopack(e)) => {
             eprintln!("LUO-STASH ERROR: {e}");
             ExitCode::FAILURE
         }
