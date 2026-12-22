@@ -723,12 +723,43 @@ pub fn get_dumpable() -> io::Result<i32> {
     Ok(rc)
 }
 
+/// Match a Linux kernel cmdline parameter name against a canonical underscore name
+/// using Linux `parameq()` semantics (`init/main.c` / `kernel/params.c`), where `-`
+/// and `_` are equivalent in parameter keys.
+fn param_key_eq(key: &str, canonical: &str) -> bool {
+    key.len() == canonical.len()
+        && key
+            .bytes()
+            .zip(canonical.bytes())
+            .all(|(a, b)| (if a == b'-' { b'_' } else { a }) == b)
+}
+
+/// Return `true` iff `val` is an explicit falsy boolean literal accepted by Linux
+/// `kstrtobool()` (`0`, `n`, `no`, `f`, `false`, `off`, case-insensitive, with optional
+/// surrounding double quotes stripped).
+fn is_explicit_kernel_false(val: &str) -> bool {
+    let v = val
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(val);
+    v.eq_ignore_ascii_case("0")
+        || v.eq_ignore_ascii_case("n")
+        || v.eq_ignore_ascii_case("no")
+        || v.eq_ignore_ascii_case("f")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("off")
+}
+
 /// Parse a Linux `/proc/cmdline` string and return `true` iff the kernel command line
-/// enables `init_on_free=1` as an exact kernel parameter token before any `--`
-/// separator (honoring Linux `early_param` left-to-right override order and quoted
-/// values). Rejects substring spoofs such as `fooinit_on_free=1` or `init_on_free=10`.
+/// enables `init_on_free=1` (or hyphen-normalized `init-on-free=1` per Linux `parameq`)
+/// as an exact kernel parameter token before any `--` separator, honoring Linux
+/// `early_param` left-to-right override order, quoted values, and the `page_poison`
+/// precedence rule (`mm/mm_init.c`: `CONFIG_PAGE_POISONING=y` disables `init_on_free`
+/// whenever `page_poison` is enabled). Fails closed on substring spoofs, non-`1`
+/// values, or any non-false `page_poison` / `page-poison` parameter.
 pub fn cmdline_has_init_on_free(cmdline: &str) -> bool {
     let mut enabled = false;
+    let mut page_poison = false;
     let bytes = cmdline.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -753,13 +784,19 @@ pub fn cmdline_has_init_on_free(cmdline: &str) -> bool {
         if token == "--" {
             break;
         }
-        if token == "init_on_free=1" {
-            enabled = true;
-        } else if token.starts_with("init_on_free=") {
-            enabled = false;
+        let unquoted = token
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(token);
+        if let Some((key, val)) = unquoted.split_once('=') {
+            if param_key_eq(key, "init_on_free") {
+                enabled = token == unquoted && val == "1";
+            } else if param_key_eq(key, "page_poison") && !is_explicit_kernel_false(val) {
+                page_poison = true;
+            }
         }
     }
-    enabled
+    enabled && !page_poison
 }
 
 /// Return `true` iff the running Linux kernel was booted with the exact kernel
@@ -1864,6 +1901,50 @@ mod tests {
             "desc=\"hello init_on_free=1 world\"",
             "\"init_on_free=1\"",
             "desc=\"unclosed init_on_free=1",
+        ] {
+            assert!(
+                !cmdline_has_init_on_free(bad),
+                "must reject cmdline: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cmdline_has_init_on_free_handles_parameq_hyphens_and_page_poison_override() {
+        // Linux parameq() normalizes '-' <-> '_' on early_param keys before '='.
+        for good in [
+            "init-on-free=1",
+            "root=UUID=abc init-on-free=1 kho=on",
+            "init-on_free=1",
+            "init_on-free=1",
+            "init-on-free=0 init_on_free=1",
+            "init_on_free=0 init-on-free=1",
+            "init_on_free=1 page_poison=0",
+            "init_on_free=1 page-poison=off",
+            "init_on_free=1 -- page_poison=1",
+        ] {
+            assert!(
+                cmdline_has_init_on_free(good),
+                "must accept cmdline: {good:?}"
+            );
+        }
+
+        // Hyphenated disable and CONFIG_PAGE_POISONING=y page_poison override fail closed.
+        for bad in [
+            "init_on_free=1 init-on-free=0",
+            "init-on-free=1 init_on_free=0",
+            "init-on-free=1 init-on-free=0",
+            "init_on_free=1 \"init-on-free=0\"",
+            "fooinit-on-free=1",
+            "init_on_free=1 page_poison=1",
+            "page_poison=1 init_on_free=1",
+            "init_on_free=1 page-poison=1",
+            "init_on_free=1 page_poison=on",
+            "init_on_free=1 page-poison=ON",
+            "init_on_free=1 page_poison=y",
+            "init_on_free=1 page_poison=\"1\"",
+            "init_on_free=1 \"page_poison=1\"",
+            "init-on-free=1 page_poison=1",
         ] {
             assert!(
                 !cmdline_has_init_on_free(bad),
