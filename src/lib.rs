@@ -16,6 +16,7 @@ compile_error!(
     "luo-rs raw Linux FFI layouts require 64-bit little-endian Linux (x86_64, aarch64, or riscv64)"
 );
 
+pub mod luopack;
 pub mod sha256;
 
 use std::collections::BTreeSet;
@@ -65,7 +66,18 @@ pub const F_SEAL_SEAL: i32 = 0x0001;
 pub const F_SEAL_SHRINK: i32 = 0x0002;
 pub const F_SEAL_GROW: i32 = 0x0004;
 pub const F_SEAL_WRITE: i32 = 0x0008;
-const O_CLOEXEC: i32 = 0o2000000;
+pub const O_RDONLY: i32 = 0;
+pub const O_WRONLY: i32 = 1;
+pub const O_RDWR: i32 = 2;
+pub const O_CREAT: i32 = 0o100;
+pub const O_EXCL: i32 = 0o200;
+pub const O_NONBLOCK: i32 = 0o4000;
+pub const O_CLOEXEC: i32 = 0o2000000;
+pub const O_PATH: i32 = 0o10000000;
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECTORY: i32 = 0o40000;
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+pub const O_DIRECTORY: i32 = 0o200000;
 #[cfg(target_arch = "aarch64")]
 pub const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]

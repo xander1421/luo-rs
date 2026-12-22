@@ -13,3 +13,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "luo-warmcache"
 path = "src/main.rs"
+
+[[bin]]
+name = "luo-stash"
+path = "src/bin/luo_stash.rs"

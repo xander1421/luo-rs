@@ -4,12 +4,19 @@ Zero-dependency Rust interface for the Linux Live Update Orchestrator (`/dev/liv
 
 ## Components
 
-- `luo_rs` library (`src/lib.rs`, `src/sha256.rs`):
+- `luo_rs` library (`src/lib.rs`, `src/sha256.rs`, `src/luopack.rs`):
   - Exact Linux `0xBA` ioctl bindings (`CREATE_SESSION`, `RETRIEVE_SESSION`, `PRESERVE_FD`, `RETRIEVE_FD`, `FINISH`, `GET_NAME`) with compile-time `sizeof`, `alignof`, and `offset_of!` assertions matching `<uapi/linux/liveupdate.h>` and 64-bit Linux socket/poll layouts.
   - `LuoSession::from_owned_fd(fd)` (safe) and `unsafe fn LuoSession::from_systemd(fd_name)` (single-claim inherited `LISTEN_FDS` adoption with `FD_CLOEXEC` enforcement and `LISTEN_FDS <= 4096` safety cap).
   - `sd_notify_fdstore`, `sd_notify_fdstore_file` (Mode 1 `FileDescriptorStorePreserve=yes` without `LUOSession=`), `sd_notify_fdstore_remove`, `sd_notify_ready`, `sd_notify_ready_with_status`, and `sd_notify_barrier` (`BARRIER=1` pipe-EOF synchronization).
   - `create_memfd(name)` (`MFD_CLOEXEC | MFD_ALLOW_SEALING`), `seal_memfd_immutable`, `get_memfd_seals`, and RAII zero-copy `MappedMemfd` (`unsafe MappedMemfd::map` + safe `MappedMemfd::map_sealed_readonly` enforcing `F_SEAL_WRITE | F_SEAL_SHRINK` and EOF bounds).
   - FIPS 180-4 SHA-256 (`sha256.rs`) with runtime-dispatched x86_64 SHA-NI hardware acceleration (`sha`/`ssse3`/`sse4.1`, ~2.1–2.2 GiB/s) + scalar fallback, verified against NIST test vectors.
+  - `LUOPACK1` binary multi-file archive codec (`luopack.rs`) for packing directory trees (such as CRIU checkpoint directories) into a single LUO-preserved sealed `memfd` or local archive file, with header/manifest SHA-256 + per-entry SHA-256 verification before atomic, symlink-proof extraction.
+- `luo-stash` binary (`src/bin/luo_stash.rs`):
+  - `pack-dir <dir> <session_name> [--fdstore] [--hold] [--barrier]`
+  - `unpack-dir <session_name> <out_dir> [--fdstore] [--mode-0600]`
+  - `pack-file <dir> <out_archive>`
+  - `unpack-file <in_archive> <out_dir> [--mode-0600]`
+  - `verify-file <in_archive>`
 - `luo-warmcache` binary (`src/main.rs`):
   - `preserve <session> <size_mib> [--hold] [--barrier] [pci_dev_path ...]`
   - `retrieve <session> <size_mib> [pci|<count>]`
