@@ -45,6 +45,7 @@ const MMAP_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 const TOKEN_WARM_MEMFD: u64 = 0x5741_524D_0001;
 const TOKEN_PCI_DEV: u64 = 0x5741_524D_0002;
 const EEXIST: i32 = 17;
+const ENOENT: i32 = 2;
 const EINVAL: i32 = 22;
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -425,6 +426,17 @@ fn run() -> io::Result<()> {
         }
         "rearm" => {
             let flags = split_mode_flags(&args[4..]);
+            if !flags.hold
+                && std::env::var("NOTIFY_SOCKET")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .is_none()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "rearm requires NOTIFY_SOCKET (FDSTORE=1) or --hold; checked before opening incoming session",
+                ));
+            }
             let (sess, source, externally_owned) = acquire_session(session_name, true)?;
             let kernel_name = sess.name()?;
             for idx in 0..flags.paths.len() {
@@ -439,17 +451,6 @@ fn run() -> io::Result<()> {
             let owned = sess.retrieve_fd(TOKEN_WARM_MEMFD)?;
             let mut mfd = File::from(owned);
             let digest = verify_memfd(&mut mfd, total_bytes)?;
-            if !flags.hold
-                && std::env::var("NOTIFY_SOCKET")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .is_none()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "rearm requires NOTIFY_SOCKET (FDSTORE=1) or --hold; checked before finishing incoming session",
-                ));
-            }
             sess.finish()?;
             drop(sess);
 
@@ -580,6 +581,62 @@ fn run() -> io::Result<()> {
                         ));
                     }
                     println!("LUO-RS: re-armed fresh outgoing session='{kernel_name}'");
+                    hold_forever(out_sess, mfd, Vec::new());
+                }
+                Err(retrieve_err) if retrieve_err.raw_os_error() == Some(ENOENT) => {
+                    // Incoming session has no preserved TOKEN_WARM_MEMFD (e.g., empty incoming
+                    // session or crash between `finish()` and `FDSTOREREMOVE`). Finish it cleanly,
+                    // ask PID 1 to drop the stale FDSTORE entry, and re-arm as a cold start so
+                    // `FileDescriptorStorePreserve=yes` never wedges the unit in a failure loop.
+                    let _ = sess.finish();
+                    drop(sess);
+                    if !sd_notify_fdstore_remove(session_name)? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "NOTIFY_SOCKET unavailable while removing empty incoming session",
+                        ));
+                    }
+                    let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
+                    let mut mfd = create_memfd("luo-rs-warmcache")?;
+                    let digest = populate_memfd(&mut mfd, total_bytes)?;
+                    seal_memfd_immutable(&mfd)?;
+                    let out_sess = {
+                        let luo = LiveUpdate::open_with_retry(20, Duration::from_millis(50))
+                            .map_err(|e| {
+                                io::Error::new(e.kind(), format!("open /dev/liveupdate: {e}"))
+                            })?;
+                        luo.create_session_with_retry(&kernel_name, 100, Duration::from_millis(10))
+                            .map_err(|e| {
+                                io::Error::new(
+                                    e.kind(),
+                                    format!(
+                                        "re-create outgoing session '{kernel_name}' after ENOENT: {e}"
+                                    ),
+                                )
+                            })?
+                    };
+                    out_sess.preserve_fd(&mfd, TOKEN_WARM_MEMFD)?;
+                    if !sd_notify_fdstore(session_name, &out_sess)? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "NOTIFY_SOCKET unavailable while pushing replacement session to FDSTORE",
+                        ));
+                    }
+                    let _ = sd_notify_barrier(BARRIER_TIMEOUT)?;
+                    let digest_hex = hex(&digest);
+                    let status = format!(
+                        "LUO cold-recovered (ENOENT) {size_mib}MiB sha256={}..",
+                        &digest_hex[..16]
+                    );
+                    if !sd_notify_ready_with_status(&status)? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "NOTIFY_SOCKET unavailable while signaling READY=1 after ENOENT recovery",
+                        ));
+                    }
+                    println!(
+                        "LUO-RS: COLD RECOVER (ENOENT) session='{kernel_name}' size={size_mib}MiB sha256={digest_hex}"
+                    );
                     hold_forever(out_sess, mfd, Vec::new());
                 }
                 Err(retrieve_err) if retrieve_err.raw_os_error() == Some(EINVAL) => {

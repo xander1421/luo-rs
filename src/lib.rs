@@ -1343,10 +1343,9 @@ mod tests {
 
         seal_memfd_immutable(&f).expect("seal_memfd_immutable");
         let seals = get_memfd_seals(&f).expect("get_memfd_seals");
-        assert_eq!(
-            seals,
-            F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL
-        );
+        let required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
+        // Mask rather than `==` so hosts with `vm.memfd_noexec >= 1` (`F_SEAL_EXEC`) also pass.
+        assert_eq!(seals & required, required);
         // Any mutation (write, shrink, grow, writable mmap, extra seal) must fail with EPERM.
         assert_eq!(
             f.write_all(b"tamper").unwrap_err().kind(),
