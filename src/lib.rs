@@ -24,7 +24,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{align_of, offset_of, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -74,6 +74,7 @@ const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const MAP_SHARED: i32 = 0x01;
 const MADV_SEQUENTIAL: i32 = 2;
+const SC_PAGESIZE: i32 = 30;
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
 const AF_UNIX: u16 = 1;
@@ -276,6 +277,35 @@ unsafe extern "C" {
     ) -> *mut core::ffi::c_void;
     fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
     fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
+    fn sysconf(name: i32) -> isize;
+}
+
+fn system_page_size() -> io::Result<u64> {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    if let Some(&ps) = PAGE_SIZE.get() {
+        return Ok(ps);
+    }
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes an integer enum and dereferences no pointers.
+    let ps = unsafe { sysconf(SC_PAGESIZE) };
+    if ps <= 0 || (ps as u64 & (ps as u64 - 1)) != 0 {
+        return Err(io::Error::other(format!(
+            "unexpected sysconf(_SC_PAGESIZE) value: {ps}"
+        )));
+    }
+    let ps_u64 = ps as u64;
+    let _ = PAGE_SIZE.set(ps_u64);
+    Ok(ps_u64)
+}
+
+fn ensure_char_device(file: &File, path: &str) -> io::Result<()> {
+    let ft = file.metadata()?.file_type();
+    if !ft.is_char_device() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{path} is not a character device"),
+        ));
+    }
+    Ok(())
 }
 
 /// Invoke a pointer-argument `ioctl` retrying on `EINTR`.
@@ -355,6 +385,7 @@ impl LiveUpdate {
             .write(true)
             .custom_flags(O_NOFOLLOW)
             .open("/dev/liveupdate")?;
+        ensure_char_device(&file, "/dev/liveupdate")?;
         Ok(Self { file })
     }
 
@@ -529,9 +560,8 @@ impl LuoSession {
         // SAFETY: Caller upheld the `# Safety` contract of exclusive inherited FD ownership,
         // `raw_fd` was verified open via `fcntl`, and `CLAIMED_LISTEN_FDS` prevents any
         // second claim within `luo-rs`.
-        Ok(Some(Self {
-            fd: unsafe { OwnedFd::from_raw_fd(raw_fd) },
-        }))
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        Ok(Some(Self { fd }))
     }
 
     /// Wrap an already-open session FD (transfers ownership).
@@ -540,9 +570,8 @@ impl LuoSession {
     /// Caller must ensure `fd` is a valid, uniquely owned LUO session file descriptor.
     pub unsafe fn from_raw_fd(fd: RawFd) -> Self {
         // SAFETY: Caller upholds the `# Safety` contract of unique valid ownership of `fd`.
-        Self {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Self { fd }
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
@@ -680,12 +709,13 @@ pub struct MappedMemfd {
 
 impl MappedMemfd {
     /// Map `[offset, offset + len)` of `file` via `MAP_SHARED`.
-    /// `offset` must be page-aligned (4 KiB); `len` must be non-zero.
+    /// `offset` must be aligned to `sysconf(_SC_PAGESIZE)`; `len` must be in `1..=isize::MAX`.
     pub fn map<F: AsRawFd>(file: &F, offset: u64, len: usize, writable: bool) -> io::Result<Self> {
-        if len == 0 || (offset & 0xfff) != 0 {
+        let page_size = system_page_size()?;
+        if len == 0 || len > isize::MAX as usize || (offset & (page_size - 1)) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "mmap window must be non-zero and 4 KiB page-aligned",
+                "mmap window must have len in 1..=isize::MAX and system-page-aligned offset",
             ));
         }
         let off = i64::try_from(offset).map_err(|_| {
@@ -808,9 +838,10 @@ pub fn sd_notify_to(socket_path: &str, payload: &str, attach_fd: Option<RawFd>) 
     // SAFETY: `socket()` just returned a newly allocated, uniquely owned socket FD.
     let sock = unsafe { OwnedFd::from_raw_fd(sock_raw) };
 
-    let mut data = payload.as_bytes().to_vec();
+    let data = payload.as_bytes();
     let mut iov = IoVec {
-        iov_base: data.as_mut_ptr(),
+        // `sendmsg` only reads from `iov_base`; POSIX defines `iov_base` as `void *`.
+        iov_base: data.as_ptr().cast_mut(),
         iov_len: data.len(),
     };
     let mut cbuf = CmsgFdBuf {
@@ -1240,5 +1271,62 @@ mod tests {
         // Read-only zero-copy mmap still succeeds and reads exact preserved bytes.
         let ro = MappedMemfd::map(&f, 0, 8192, false).expect("ro map");
         assert!(ro.as_slice().iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn mapped_memfd_rejects_zero_oversize_and_unaligned_offsets() {
+        let f = create_memfd("mmap-bounds-test").expect("memfd");
+        f.set_len(8192).expect("set_len");
+        assert_eq!(
+            MappedMemfd::map(&f, 0, 0, false).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            MappedMemfd::map(&f, 0, (isize::MAX as usize) + 1, false)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            MappedMemfd::map(&f, 1, 4096, false).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn ensure_char_device_rejects_regular_and_memfd_files() {
+        let f = create_memfd("not-a-chrdev").expect("memfd");
+        assert_eq!(
+            ensure_char_device(&f, "/dev/liveupdate")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn o_nofollow_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+        let base = format!(
+            "/tmp/luo-rs-nofollow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let target = format!("{base}.target");
+        let link = format!("{base}.link");
+        std::fs::write(&target, b"x").expect("write target");
+        symlink(&target, &link).expect("symlink");
+        let err = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&link)
+            .expect_err("O_NOFOLLOW must reject symlink");
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+        assert_eq!(err.raw_os_error(), Some(40)); // ELOOP
     }
 }

@@ -209,6 +209,7 @@ unsafe fn compress_blocks_sha_ni(state: &mut [u32; 8], blocks: &[u8]) {
 
         #[inline(always)]
         unsafe fn rounds4(state0: &mut __m128i, state1: &mut __m128i, msg: __m128i, r: usize) {
+            // SAFETY: Caller verified `sha`, `ssse3`, and `sse4.1` via `is_x86_feature_detected!`.
             unsafe {
                 let k = _mm_set_epi32(
                     K[r + 3] as i32,
@@ -225,6 +226,7 @@ unsafe fn compress_blocks_sha_ni(state: &mut [u32; 8], blocks: &[u8]) {
 
         #[inline(always)]
         unsafe fn next_msg(m0: __m128i, m1: __m128i, m2: __m128i, m3: __m128i) -> __m128i {
+            // SAFETY: Caller verified `sha`, `ssse3`, and `sse4.1` via `is_x86_feature_detected!`.
             unsafe {
                 let tmp = _mm_alignr_epi8::<4>(m3, m2);
                 let part = _mm_add_epi32(_mm_sha256msg1_epu32(m0, m1), tmp);

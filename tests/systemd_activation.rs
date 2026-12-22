@@ -99,18 +99,12 @@ fn child_entry() {
 
             // Second claim while held AND third claim after drop must return Ok(None).
             // SAFETY: Same isolated child process.
-            assert!(
-                unsafe { LuoSession::from_systemd("target-session") }
-                    .expect("second")
-                    .is_none()
-            );
+            let second = unsafe { LuoSession::from_systemd("target-session") }.expect("second");
+            assert!(second.is_none());
             drop(first);
             // SAFETY: Same isolated child process.
-            assert!(
-                unsafe { LuoSession::from_systemd("target-session") }
-                    .expect("third")
-                    .is_none()
-            );
+            let third = unsafe { LuoSession::from_systemd("target-session") }.expect("third");
+            assert!(third.is_none());
         }
         "reject-huge-listen-fds" => {
             // SAFETY: Isolated child process testing safety cap on LISTEN_FDS.

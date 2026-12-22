@@ -21,6 +21,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <unistd.h>
 #include <linux/liveupdate.h>
 
 #define CHECK_EQ(expr, expect) do { \
@@ -130,6 +131,8 @@ int main(void)
     CHECK_EQ(PROT_WRITE, 0x2);
     CHECK_EQ(MAP_SHARED, 0x01);
     CHECK_EQ(MADV_SEQUENTIAL, 2);
+    CHECK_EQ(_SC_PAGESIZE, 30);
+    CHECK_EQ(ELOOP, 40);
     CHECK_EQ(POLLIN, 0x0001);
     CHECK_EQ(POLLERR, 0x0008);
     CHECK_EQ(POLLHUP, 0x0010);

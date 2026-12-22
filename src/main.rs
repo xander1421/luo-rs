@@ -723,4 +723,43 @@ mod tests {
             io::ErrorKind::InvalidData
         );
     }
+
+    #[test]
+    fn multi_window_unaligned_memfd_matches_legacy_and_detects_second_window_flip() {
+        // Spans > 4 MiB MMAP_WINDOW_BYTES with an unaligned non-page-multiple tail.
+        let size = (MMAP_WINDOW_BYTES as u64) + 1024 * 1024 + 13;
+        let mut legacy = create_memfd("multi-win-legacy").expect("memfd");
+        let expected = populate_memfd_legacy_scalar(&mut legacy, size).expect("legacy pop");
+
+        let mut fast = create_memfd("multi-win-fast").expect("memfd");
+        let got = populate_memfd(&mut fast, size).expect("fast pop");
+        assert_eq!(got, expected);
+        assert_eq!(
+            verify_memfd(&mut fast, size).expect("fast verify"),
+            expected
+        );
+
+        // Flip 1 bit inside the second mmap window (> 4 MiB).
+        let flip_off = (MMAP_WINDOW_BYTES as u64) + 7;
+        fast.seek(SeekFrom::Start(flip_off)).unwrap();
+        let mut b = [0u8; 1];
+        fast.read_exact(&mut b).unwrap();
+        b[0] ^= 0x80;
+        fast.seek(SeekFrom::Start(flip_off)).unwrap();
+        fast.write_all(&b).unwrap();
+        assert_eq!(
+            verify_memfd(&mut fast, size).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Restore byte, seal immutable, and confirm read-only multi-window verify still passes.
+        b[0] ^= 0x80;
+        fast.seek(SeekFrom::Start(flip_off)).unwrap();
+        fast.write_all(&b).unwrap();
+        seal_memfd_immutable(&fast).expect("seal");
+        assert_eq!(
+            verify_memfd(&mut fast, size).expect("sealed verify"),
+            expected
+        );
+    }
 }
