@@ -11,12 +11,15 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/falloc.h>
+#include <linux/memfd.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -119,18 +122,38 @@ int main(void)
     CHECK_EQ(F_SEAL_SHRINK, 0x0002);
     CHECK_EQ(F_SEAL_GROW, 0x0004);
     CHECK_EQ(F_SEAL_WRITE, 0x0008);
+    CHECK_EQ(F_SEAL_EXEC, 0x0020);
+    CHECK_EQ(FALLOC_FL_KEEP_SIZE, 0x01);
+    CHECK_EQ(FALLOC_FL_PUNCH_HOLE, 0x02);
+    CHECK_EQ(PR_GET_DUMPABLE, 3);
+    CHECK_EQ(PR_SET_DUMPABLE, 4);
+    CHECK_EQ(sizeof(off_t), 8);
+    CHECK_EQ(sizeof(mode_t), 4);
+    CHECK_EQ(O_RDONLY, 0);
+    CHECK_EQ(O_WRONLY, 1);
+    CHECK_EQ(O_RDWR, 2);
+    CHECK_EQ(O_CREAT, 0100);
+    CHECK_EQ(O_EXCL, 0200);
+    CHECK_EQ(O_NONBLOCK, 04000);
     CHECK_EQ(O_CLOEXEC, 02000000);
+    CHECK_EQ(O_PATH, 010000000);
+    CHECK_EQ(AT_REMOVEDIR, 0x200);
 #if defined(__aarch64__)
+    CHECK_EQ(O_DIRECTORY, 040000);
     CHECK_EQ(O_NOFOLLOW, 0100000);
 #else
+    CHECK_EQ(O_DIRECTORY, 0200000);
     CHECK_EQ(O_NOFOLLOW, 0400000);
 #endif
+    CHECK_EQ(ENOTDIR, 20);
     CHECK_EQ(MFD_CLOEXEC, 0x0001);
     CHECK_EQ(MFD_ALLOW_SEALING, 0x0002);
+    CHECK_EQ(MFD_NOEXEC_SEAL, 0x0008);
     CHECK_EQ(PROT_READ, 0x1);
     CHECK_EQ(PROT_WRITE, 0x2);
     CHECK_EQ(MAP_SHARED, 0x01);
     CHECK_EQ(MADV_SEQUENTIAL, 2);
+    CHECK_EQ(MADV_DONTDUMP, 16);
     CHECK_EQ(_SC_PAGESIZE, 30);
     CHECK_EQ(ELOOP, 40);
     CHECK_EQ(POLLIN, 0x0001);

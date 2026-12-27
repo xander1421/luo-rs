@@ -16,8 +16,11 @@ compile_error!(
     "luo-rs raw Linux FFI layouts require 64-bit little-endian Linux (x86_64, aarch64, or riscv64)"
 );
 
+pub mod luopack;
 pub mod sha256;
 
+use core::ptr::write_volatile;
+use core::sync::atomic::{Ordering, compiler_fence};
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -54,6 +57,7 @@ const SYS_MEMFD_CREATE: isize = 279;
 
 const MFD_CLOEXEC: u32 = 0x0001;
 const MFD_ALLOW_SEALING: u32 = 0x0002;
+const MFD_NOEXEC_SEAL: u32 = 0x0008;
 const SD_LISTEN_FDS_START: RawFd = 3;
 const MAX_LISTEN_FDS: i32 = 4096;
 const F_GETFD: i32 = 1;
@@ -65,7 +69,23 @@ pub const F_SEAL_SEAL: i32 = 0x0001;
 pub const F_SEAL_SHRINK: i32 = 0x0002;
 pub const F_SEAL_GROW: i32 = 0x0004;
 pub const F_SEAL_WRITE: i32 = 0x0008;
-const O_CLOEXEC: i32 = 0o2000000;
+pub const F_SEAL_EXEC: i32 = 0x0020;
+pub const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+pub const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+const PR_GET_DUMPABLE: i32 = 3;
+const PR_SET_DUMPABLE: i32 = 4;
+pub const O_RDONLY: i32 = 0;
+pub const O_WRONLY: i32 = 1;
+pub const O_RDWR: i32 = 2;
+pub const O_CREAT: i32 = 0o100;
+pub const O_EXCL: i32 = 0o200;
+pub const O_NONBLOCK: i32 = 0o4000;
+pub const O_CLOEXEC: i32 = 0o2000000;
+pub const O_PATH: i32 = 0o10000000;
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECTORY: i32 = 0o40000;
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+pub const O_DIRECTORY: i32 = 0o200000;
 #[cfg(target_arch = "aarch64")]
 pub const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
@@ -74,6 +94,7 @@ const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const MAP_SHARED: i32 = 0x01;
 const MADV_SEQUENTIAL: i32 = 2;
+const MADV_DONTDUMP: i32 = 16;
 const SC_PAGESIZE: i32 = 30;
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
@@ -88,6 +109,7 @@ const POLLNVAL: i16 = 0x0020;
 const EINTR: i32 = 4;
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
+const EINVAL: i32 = 22;
 
 static CLAIMED_LISTEN_FDS: OnceLock<Mutex<BTreeSet<RawFd>>> = OnceLock::new();
 
@@ -262,6 +284,8 @@ const _: () = {
 unsafe extern "C" {
     fn ioctl(fd: i32, request: IoctlReq, ...) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn prctl(option: i32, ...) -> i32;
+    fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
     fn syscall(num: isize, ...) -> isize;
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn sendmsg(sockfd: i32, msg: *const MsgHdr, flags: i32) -> isize;
@@ -280,7 +304,7 @@ unsafe extern "C" {
     fn sysconf(name: i32) -> isize;
 }
 
-fn system_page_size() -> io::Result<u64> {
+pub(crate) fn system_page_size() -> io::Result<u64> {
     static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
     if let Some(&ps) = PAGE_SIZE.get() {
         return Ok(ps);
@@ -371,6 +395,28 @@ fn encode_session_name(name: &str) -> io::Result<[u8; LIVEUPDATE_SESSION_NAME_LE
     let mut buf = [0u8; LIVEUPDATE_SESSION_NAME_LENGTH];
     buf[..bytes.len()].copy_from_slice(bytes);
     Ok(buf)
+}
+
+fn decode_session_name(raw: &[u8; LIVEUPDATE_SESSION_NAME_LENGTH]) -> io::Result<String> {
+    let Some(nul) = raw.iter().position(|&b| b == 0) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned unterminated LUO session name",
+        ));
+    };
+    if nul == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned empty LUO session name",
+        ));
+    }
+    let s = std::str::from_utf8(&raw[..nul]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned non-UTF-8 LUO session name",
+        )
+    })?;
+    Ok(s.to_owned())
 }
 
 /// Handle to `/dev/liveupdate` (exclusive-open singleton in Linux LUO).
@@ -593,12 +639,7 @@ impl LuoSession {
                 &mut args as *mut SessionGetNameArgs,
             )?;
         }
-        let nul = args
-            .name
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(args.name.len());
-        Ok(String::from_utf8_lossy(&args.name[..nul]).into_owned())
+        decode_session_name(&args.name)
     }
 
     pub fn preserve_fd<F: AsRawFd>(&self, target: &F, token: u64) -> io::Result<()> {
@@ -661,16 +702,205 @@ impl LuoSession {
     }
 }
 
-/// Create an anonymous Linux `memfd` (`MFD_CLOEXEC | MFD_ALLOW_SEALING`) backed by RAM.
+/// Disable core dumps and non-privileged `ptrace` attachment for the calling process
+/// via `prctl(PR_SET_DUMPABLE, 0)`.
+pub fn set_non_dumpable() -> io::Result<()> {
+    // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` takes only integer arguments.
+    let rc = unsafe { prctl(PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Query current process dumpability via `prctl(PR_GET_DUMPABLE)`.
+pub fn get_dumpable() -> io::Result<i32> {
+    // SAFETY: `prctl(PR_GET_DUMPABLE)` takes no pointers and returns dumpability flag.
+    let rc = unsafe { prctl(PR_GET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rc)
+}
+
+/// Match a Linux kernel cmdline parameter name against a canonical underscore name
+/// using Linux `parameq()` semantics (`init/main.c` / `kernel/params.c`), where `-`
+/// and `_` are equivalent in parameter keys.
+fn param_key_eq(key: &str, canonical: &str) -> bool {
+    key.len() == canonical.len()
+        && key
+            .bytes()
+            .zip(canonical.bytes())
+            .all(|(a, b)| (if a == b'-' { b'_' } else { a }) == b)
+}
+
+/// Return `true` iff `val` is an explicit falsy boolean literal accepted by Linux
+/// `kstrtobool()` (`0`, `n`, `no`, `f`, `false`, `off`, case-insensitive, with optional
+/// surrounding double quotes stripped).
+fn is_explicit_kernel_false(val: &str) -> bool {
+    let v = val
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(val);
+    v.eq_ignore_ascii_case("0")
+        || v.eq_ignore_ascii_case("n")
+        || v.eq_ignore_ascii_case("no")
+        || v.eq_ignore_ascii_case("f")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("off")
+}
+
+/// Parse a Linux `/proc/cmdline` string and return `true` iff the kernel command line
+/// enables `init_on_free=1` (or hyphen-normalized `init-on-free=1` per Linux `parameq`)
+/// as an exact kernel parameter token before any `--` separator, honoring Linux
+/// `early_param` left-to-right override order, quoted values, and the `page_poison`
+/// precedence rule (`mm/mm_init.c`: `CONFIG_PAGE_POISONING=y` disables `init_on_free`
+/// whenever `page_poison` is enabled). Fails closed on substring spoofs, non-`1`
+/// values, or any non-false `page_poison` / `page-poison` parameter.
+pub fn cmdline_has_init_on_free(cmdline: &str) -> bool {
+    let mut enabled = false;
+    let mut page_poison = false;
+    let bytes = cmdline.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                in_quotes = !in_quotes;
+            } else if b.is_ascii_whitespace() && !in_quotes {
+                break;
+            }
+            i += 1;
+        }
+        let token = &cmdline[start..i];
+        if token == "--" {
+            break;
+        }
+        let unquoted = token
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(token);
+        if let Some((key, val)) = unquoted.split_once('=') {
+            if param_key_eq(key, "init_on_free") {
+                enabled = token == unquoted && val == "1";
+            } else if param_key_eq(key, "page_poison") && !is_explicit_kernel_false(val) {
+                page_poison = true;
+            }
+        }
+    }
+    enabled && !page_poison
+}
+
+/// Return `true` iff the running Linux kernel was booted with the exact kernel
+/// parameter `init_on_free=1` in `/proc/cmdline` (Linux `mm/mm_init.c` `early_param`,
+/// which zeroes freed pages in `mm/page_alloc.c` and is not exported under
+/// `/sys/kernel/mm`). Fails closed (`false`) if `/proc/cmdline` cannot be read.
+pub fn kernel_init_on_free_enabled() -> bool {
+    let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") else {
+        return false;
+    };
+    cmdline_has_init_on_free(&cmdline)
+}
+
+/// Overwrite every byte of `buf` with zeros using volatile writes and a `SeqCst`
+/// compiler fence so dead-store elimination cannot elide wiping before hole-punching.
+fn zeroize_bytes(buf: &mut [u8]) {
+    for slot in buf.iter_mut() {
+        // SAFETY: `slot` is a valid, uniquely borrowed mutable byte inside `buf`.
+        unsafe { write_volatile(slot, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Deallocate backing pages in `[offset, offset + len)` of an unsealed file/memfd while
+/// preserving its logical file size (`fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`).
+pub fn punch_hole<F: AsRawFd>(file: &F, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let off = i64::try_from(offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole offset > i64::MAX"))?;
+    let length = i64::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole len > i64::MAX"))?;
+    loop {
+        // SAFETY: `file` is a valid open descriptor and `off`/`length` are non-negative `i64`.
+        let rc = unsafe {
+            fallocate(
+                file.as_raw_fd(),
+                FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                off,
+                length,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Zero and deallocate an unsealed `memfd` in place: overwrite every byte with zeros
+/// via `write_volatile` under `MADV_DONTDUMP`, then deallocate every backing page with
+/// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`.
+pub fn shred_memfd(file: &File) -> io::Result<()> {
+    const WINDOW: usize = 4 * 1024 * 1024;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let mut off = 0u64;
+    while off < len {
+        let n = ((len - off) as usize).min(WINDOW);
+        // SAFETY: Caller exclusively owns this unsealed memfd and `off` is 4 MiB page-aligned.
+        let mut map = unsafe { MappedMemfd::map(file, off, n, true) }?;
+        map.madvise_dontdump()?;
+        if let Some(slice) = map.as_mut_slice() {
+            zeroize_bytes(slice);
+        }
+        drop(map);
+        off += n as u64;
+    }
+    let page_size = system_page_size()?;
+    let punch_len = len
+        .checked_add(page_size - 1)
+        .map(|v| v & !(page_size - 1))
+        .unwrap_or(len);
+    punch_hole(file, 0, punch_len)
+}
+
+/// Create an anonymous Linux `memfd` backed by RAM (`MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL`,
+/// cleanly falling back to `MFD_CLOEXEC | MFD_ALLOW_SEALING` on kernels without `MFD_NOEXEC_SEAL`).
 pub fn create_memfd(name: &str) -> io::Result<File> {
     let cname = CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in memfd name"))?;
-    let flags = (MFD_CLOEXEC | MFD_ALLOW_SEALING) as usize;
+    let primary_flags = (MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL) as usize;
     // SAFETY: `cname` is a valid NUL-terminated C string and `SYS_MEMFD_CREATE` matches
     // the compile-time gated target architecture.
-    let fd = unsafe { syscall(SYS_MEMFD_CREATE, cname.as_ptr(), flags) };
+    let mut fd = unsafe { syscall(SYS_MEMFD_CREATE, cname.as_ptr(), primary_flags) };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINVAL) {
+            let fallback_flags = (MFD_CLOEXEC | MFD_ALLOW_SEALING) as usize;
+            // SAFETY: Same valid `cname` and target-gated `SYS_MEMFD_CREATE`.
+            fd = unsafe { syscall(SYS_MEMFD_CREATE, cname.as_ptr(), fallback_flags) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            return Err(err);
+        }
     }
     // SAFETY: `memfd_create` returned a newly allocated, uniquely owned file descriptor.
     Ok(unsafe { File::from_raw_fd(fd as RawFd) })
@@ -797,6 +1027,22 @@ impl MappedMemfd {
         // SAFETY: `F_SEAL_WRITE | F_SEAL_SHRINK` guarantees immutability and non-truncation
         // across all processes, and `offset + len <= file_len` prevents `SIGBUS` past EOF.
         unsafe { Self::map(file, offset, len, false) }
+    }
+
+    /// Exclude this mapping from process core dumps via `madvise(MADV_DONTDUMP)`.
+    pub fn madvise_dontdump(&self) -> io::Result<()> {
+        // SAFETY: `[self.ptr, self.ptr + self.len)` is a live page-aligned mapping owned by `self`.
+        let rc = unsafe {
+            madvise(
+                self.ptr.cast::<core::ffi::c_void>(),
+                self.len,
+                MADV_DONTDUMP,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Borrow the mapped region as an immutable byte slice.
@@ -1075,6 +1321,29 @@ pub fn sd_notify_fdstore_file<F: AsFd>(fd_name: &str, file: &F) -> io::Result<bo
     };
     sd_notify_fdstore_file_to(&sock, fd_name, file)?;
     Ok(true)
+}
+
+fn sd_fdstore_max_from(notify_socket: Option<&str>, fdstore: Option<&str>) -> Option<u32> {
+    let sock = notify_socket?;
+    if sock.is_empty() {
+        return None;
+    }
+    let cap = fdstore?.parse::<u32>().ok()?;
+    (cap > 0).then_some(cap)
+}
+
+/// Return the service manager's advertised `FileDescriptorStoreMax=` capacity from
+/// `$FDSTORE` (systemd >= 254, see `systemd.exec(5)`) when `$NOTIFY_SOCKET` is also set.
+pub fn sd_fdstore_max() -> Option<u32> {
+    let sock = std::env::var("NOTIFY_SOCKET").ok();
+    let fdstore = std::env::var("FDSTORE").ok();
+    sd_fdstore_max_from(sock.as_deref(), fdstore.as_deref())
+}
+
+/// Returns `true` only when `$NOTIFY_SOCKET` is set AND `$FDSTORE` advertises a non-zero
+/// `FileDescriptorStoreMax=` capacity.
+pub fn sd_fdstore_enabled() -> bool {
+    sd_fdstore_max().is_some()
 }
 
 /// Push a fresh outgoing LUO session FD into `systemd`'s File Descriptor Store
@@ -1359,8 +1628,9 @@ mod tests {
         seal_memfd_immutable(&f).expect("seal_memfd_immutable");
         let seals = get_memfd_seals(&f).expect("get_memfd_seals");
         let required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL;
-        // Mask rather than `==` so hosts with `vm.memfd_noexec >= 1` (`F_SEAL_EXEC`) also pass.
+        // Mask rather than `==` so `MFD_NOEXEC_SEAL` / `vm.memfd_noexec >= 1` (`F_SEAL_EXEC`) also passes.
         assert_eq!(seals & required, required);
+        assert_eq!(seals & !(required | F_SEAL_EXEC), 0);
         // Any mutation (write, shrink, grow, writable mmap, extra seal) must fail with EPERM.
         assert_eq!(
             f.write_all(b"tamper").unwrap_err().kind(),
@@ -1493,5 +1763,209 @@ mod tests {
         let n2 = listener.recv(&mut buf).expect("recv fdstore");
         let _ = std::fs::remove_file(&sock_path);
         assert_eq!(&buf[..n2], b"FDSTORE=1\nFDNAME=warm-memfd\n");
+    }
+
+    #[test]
+    fn decode_session_name_rejects_invalid_utf8_empty_and_unterminated() {
+        let mut valid = [0u8; LIVEUPDATE_SESSION_NAME_LENGTH];
+        valid[..10].copy_from_slice(b"warm-cache");
+        assert_eq!(decode_session_name(&valid).unwrap(), "warm-cache");
+
+        // Max 63-byte valid name + NUL terminator.
+        let mut max_ok = [0u8; LIVEUPDATE_SESSION_NAME_LENGTH];
+        max_ok[..63].fill(b'z');
+        assert_eq!(decode_session_name(&max_ok).unwrap(), "z".repeat(63));
+
+        // Invalid UTF-8 bytes must be rejected (never silently replaced with U+FFFD).
+        let mut bad_utf8 = [0u8; LIVEUPDATE_SESSION_NAME_LENGTH];
+        bad_utf8[..4].copy_from_slice(&[b'a', 0xff, 0xfe, b'b']);
+        assert_eq!(
+            decode_session_name(&bad_utf8).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Empty name must be rejected.
+        let empty = [0u8; LIVEUPDATE_SESSION_NAME_LENGTH];
+        assert_eq!(
+            decode_session_name(&empty).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Unterminated 64-byte buffer (no NUL) must be rejected.
+        let no_nul = [b'x'; LIVEUPDATE_SESSION_NAME_LENGTH];
+        assert_eq!(
+            decode_session_name(&no_nul).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn sd_fdstore_max_requires_notify_socket_and_positive_fdstore_cap() {
+        assert_eq!(sd_fdstore_max_from(None, Some("4")), None);
+        assert_eq!(sd_fdstore_max_from(Some(""), Some("4")), None);
+        assert_eq!(sd_fdstore_max_from(Some("/run/systemd/notify"), None), None);
+        assert_eq!(
+            sd_fdstore_max_from(Some("/run/systemd/notify"), Some("")),
+            None
+        );
+        assert_eq!(
+            sd_fdstore_max_from(Some("/run/systemd/notify"), Some("0")),
+            None
+        );
+        assert_eq!(
+            sd_fdstore_max_from(Some("/run/systemd/notify"), Some("yes")),
+            None
+        );
+        assert_eq!(
+            sd_fdstore_max_from(Some("/run/systemd/notify"), Some("1")),
+            Some(1)
+        );
+        assert_eq!(
+            sd_fdstore_max_from(Some("/run/systemd/notify"), Some("4")),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn session_ioctl_error_paths_on_non_luo_fd() {
+        // Real kernel ioctl error paths: LUO ioctls on a memfd fail with ENOTTY/EINVAL.
+        let mfd = create_memfd("not-a-luo-session").expect("memfd");
+        let target = create_memfd("dummy-target").expect("memfd2");
+        let fake_sess = LuoSession::from_owned_fd(mfd.into()).expect("wrap fd");
+        assert!(fake_sess.name().is_err());
+        assert!(fake_sess.preserve_fd(&target, 1).is_err());
+        assert!(fake_sess.retrieve_fd(1).is_err());
+        assert!(fake_sess.finish().is_err());
+    }
+
+    #[test]
+    fn memfd_noexec_seal_supports_hole_punching_and_shredding() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        let mut f = create_memfd("punch-hole-test").expect("memfd");
+        // Write 1 MiB of non-zero data.
+        let data = vec![0x5Au8; 1024 * 1024];
+        f.write_all(&data).unwrap();
+        let before_blocks = f.metadata().unwrap().blocks();
+        assert!(before_blocks >= 2048, "expected allocated blocks");
+
+        // Punch first 512 KiB -> allocated blocks drop by ~half.
+        punch_hole(&f, 0, 512 * 1024).expect("punch first half");
+        let mid_blocks = f.metadata().unwrap().blocks();
+        assert!(
+            mid_blocks < before_blocks && mid_blocks > 0,
+            "mid_blocks={mid_blocks} before={before_blocks}"
+        );
+
+        // Shred remainder -> zero blocks left.
+        shred_memfd(&f).expect("shred_memfd");
+        assert_eq!(f.metadata().unwrap().blocks(), 0);
+        assert_eq!(f.metadata().unwrap().len(), 1024 * 1024);
+
+        // Also verify sub-page unaligned length succeeds with mandatory MADV_DONTDUMP.
+        let mut small = create_memfd("shred-small-test").expect("small memfd");
+        small.write_all(b"secret-13byte").unwrap();
+        shred_memfd(&small).expect("shred small memfd");
+        assert_eq!(small.metadata().unwrap().blocks(), 0);
+        assert_eq!(small.metadata().unwrap().len(), 13);
+
+        // Verify MADV_DONTDUMP helper succeeds on a real mapped memfd.
+        // SAFETY: Fresh unshared memfd of length 1 MiB, sole live mapping.
+        let map = unsafe { MappedMemfd::map(&f, 0, 4096, false) }.expect("ro map");
+        map.madvise_dontdump().expect("madvise(MADV_DONTDUMP)");
+    }
+
+    #[test]
+    fn cmdline_has_init_on_free_is_token_exact_and_rejects_spoofs() {
+        // Exact matches at every position and whitespace style.
+        assert!(cmdline_has_init_on_free("init_on_free=1"));
+        assert!(cmdline_has_init_on_free("init_on_free=1 quiet"));
+        assert!(cmdline_has_init_on_free(
+            "root=UUID=abc rw init_on_free=1 kho=on liveupdate=on\n"
+        ));
+        assert!(cmdline_has_init_on_free("quiet\tinit_on_free=1\n"));
+        assert!(cmdline_has_init_on_free("init_on_free=0 init_on_free=1"));
+        assert!(cmdline_has_init_on_free("init_on_free=1 -- init_on_free=0"));
+
+        // Must reject absence, disable, non-exact values, and substring spoofs.
+        for bad in [
+            "",
+            "root=UUID=abc rw kho=on liveupdate=on",
+            "init_on_free=0",
+            "init_on_free=",
+            "init_on_free=y",
+            "init_on_free=on",
+            "init_on_free=true",
+            "fooinit_on_free=1",
+            "my_init_on_free=1",
+            "x=init_on_free=1",
+            "init_on_free=10",
+            "init_on_free=1foo",
+            "init_on_free=1,0",
+            "init_on_free=1 init_on_free=0",
+            "init_on_free=1 init_on_free=10",
+            "quiet -- init_on_free=1",
+            "desc=\"hello init_on_free=1 world\"",
+            "\"init_on_free=1\"",
+            "desc=\"unclosed init_on_free=1",
+        ] {
+            assert!(
+                !cmdline_has_init_on_free(bad),
+                "must reject cmdline: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cmdline_has_init_on_free_handles_parameq_hyphens_and_page_poison_override() {
+        // Linux parameq() normalizes '-' <-> '_' on early_param keys before '='.
+        for good in [
+            "init-on-free=1",
+            "root=UUID=abc init-on-free=1 kho=on",
+            "init-on_free=1",
+            "init_on-free=1",
+            "init-on-free=0 init_on_free=1",
+            "init_on_free=0 init-on-free=1",
+            "init_on_free=1 page_poison=0",
+            "init_on_free=1 page-poison=off",
+            "init_on_free=1 -- page_poison=1",
+        ] {
+            assert!(
+                cmdline_has_init_on_free(good),
+                "must accept cmdline: {good:?}"
+            );
+        }
+
+        // Hyphenated disable and CONFIG_PAGE_POISONING=y page_poison override fail closed.
+        for bad in [
+            "init_on_free=1 init-on-free=0",
+            "init-on-free=1 init_on_free=0",
+            "init-on-free=1 init-on-free=0",
+            "init_on_free=1 \"init-on-free=0\"",
+            "fooinit-on-free=1",
+            "init_on_free=1 page_poison=1",
+            "page_poison=1 init_on_free=1",
+            "init_on_free=1 page-poison=1",
+            "init_on_free=1 page_poison=on",
+            "init_on_free=1 page-poison=ON",
+            "init_on_free=1 page_poison=y",
+            "init_on_free=1 page_poison=\"1\"",
+            "init_on_free=1 \"page_poison=1\"",
+            "init-on-free=1 page_poison=1",
+        ] {
+            assert!(
+                !cmdline_has_init_on_free(bad),
+                "must reject cmdline: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_init_on_free_enabled_matches_live_proc_cmdline() {
+        let live = std::fs::read_to_string("/proc/cmdline").expect("read /proc/cmdline");
+        assert_eq!(
+            kernel_init_on_free_enabled(),
+            cmdline_has_init_on_free(&live)
+        );
     }
 }

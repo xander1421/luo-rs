@@ -5,7 +5,7 @@
 //! unsafe `std::env::set_var` or fixed-FD `dup2` mutations inside a multithreaded test
 //! runner.
 
-use luo_rs::{LuoSession, create_memfd};
+use luo_rs::{LuoSession, create_memfd, get_dumpable, set_non_dumpable};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -112,6 +112,10 @@ fn child_entry() {
                 .expect_err("huge LISTEN_FDS must fail");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
+        "non-dumpable" => {
+            set_non_dumpable().expect("PR_SET_DUMPABLE(0)");
+            assert_eq!(get_dumpable().expect("PR_GET_DUMPABLE"), 0);
+        }
         other => panic!("unknown child case: {other}"),
     }
 }
@@ -124,4 +128,39 @@ fn from_systemd_single_claim_and_sibling_cloexec_in_subprocess() {
 #[test]
 fn from_systemd_rejects_oversized_listen_fds_in_subprocess() {
     spawn_child_case("reject-huge-listen-fds", Some("999999"));
+}
+
+#[test]
+fn set_non_dumpable_disables_core_dumps_in_subprocess() {
+    spawn_child_case("non-dumpable", None);
+}
+
+#[test]
+fn luo_warmcache_requires_fdstore_env_before_opening_session() {
+    let bin = env!("CARGO_BIN_EXE_luo-warmcache");
+    for subcmd in ["preserve", "rearm", "systemd-daemon"] {
+        let out = Command::new(bin)
+            .args([subcmd, "warm-cache", "1"])
+            .env_remove("LISTEN_PID")
+            .env_remove("LISTEN_FDS")
+            .env("NOTIFY_SOCKET", "/tmp/nonexistent-notify.sock")
+            .env_remove("FDSTORE")
+            .output()
+            .expect("run luo-warmcache");
+        assert!(
+            !out.status.success(),
+            "{subcmd} must fail when $FDSTORE is unset and --hold is omitted"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("FDSTORE"),
+            "{subcmd} stderr should mention FDSTORE requirement, got: {stderr}"
+        );
+        if subcmd == "systemd-daemon" {
+            assert!(
+                !stderr.contains("--hold"),
+                "systemd-daemon does not support --hold and must not suggest it, got: {stderr}"
+            );
+        }
+    }
 }
