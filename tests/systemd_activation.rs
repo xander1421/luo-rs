@@ -156,5 +156,11 @@ fn luo_warmcache_requires_fdstore_env_before_opening_session() {
             stderr.contains("FDSTORE"),
             "{subcmd} stderr should mention FDSTORE requirement, got: {stderr}"
         );
+        if subcmd == "systemd-daemon" {
+            assert!(
+                !stderr.contains("--hold"),
+                "systemd-daemon does not support --hold and must not suggest it, got: {stderr}"
+            );
+        }
     }
 }

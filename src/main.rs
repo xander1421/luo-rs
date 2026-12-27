@@ -321,27 +321,88 @@ fn require_fdstore_enabled(context: &str) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "{context} requires systemd FDSTORE enabled ($FDSTORE > 0 via FileDescriptorStoreMax=); pass --hold for standalone mode"
+                "{context} requires systemd FDSTORE enabled ($FDSTORE > 0 via FileDescriptorStoreMax=)"
             ),
         ));
     }
     Ok(())
 }
 
+#[derive(Debug)]
+enum FdstoreOutcome {
+    /// `$NOTIFY_SOCKET` or `$FDSTORE > 0` was not advertised before sending.
+    NotEnabled,
+    /// Both `FDSTORE=1` and `BARRIER=1` succeeded.
+    Confirmed,
+    /// `FDSTORE=1` send failed before reaching systemd.
+    PushFailed(io::Error),
+    /// `FDSTORE=1` was sent, but `BARRIER=1` failed or could not be confirmed.
+    BarrierFailed(io::Error),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HandoffDecision {
+    /// Confirmed in systemd FDSTORE (`FDSTORE=1` + `BARRIER=1`).
+    Confirmed,
+    /// FDSTORE not enabled; caller requested `--hold`.
+    HoldLocal,
+    /// Handoff failed after creating/sending; hold sole local session open instead of dropping it.
+    HoldOnFailure(String),
+    /// FDSTORE not enabled before sending and `--hold` was not set.
+    FailNotEnabled,
+}
+
+fn push_fdstore_confirmed_with<FEnabled, FStore, FBarrier>(
+    fdstore_enabled: FEnabled,
+    push_fdstore: FStore,
+    wait_barrier: FBarrier,
+) -> FdstoreOutcome
+where
+    FEnabled: FnOnce() -> bool,
+    FStore: FnOnce() -> io::Result<bool>,
+    FBarrier: FnOnce() -> io::Result<bool>,
+{
+    if !fdstore_enabled() {
+        return FdstoreOutcome::NotEnabled;
+    }
+    match push_fdstore() {
+        Ok(true) => {}
+        Ok(false) => return FdstoreOutcome::NotEnabled,
+        Err(e) => return FdstoreOutcome::PushFailed(e),
+    }
+    match wait_barrier() {
+        Ok(true) => FdstoreOutcome::Confirmed,
+        Ok(false) => FdstoreOutcome::BarrierFailed(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "NOTIFY_SOCKET unavailable during BARRIER=1 after FDSTORE=1",
+        )),
+        Err(e) => FdstoreOutcome::BarrierFailed(e),
+    }
+}
+
 /// Push `sess` to systemd FDSTORE and confirm via `BARRIER=1` only when `$NOTIFY_SOCKET`
-/// and `$FDSTORE > 0` are both advertised. Returns `Ok(true)` ONLY after both `FDSTORE=1`
-/// and `BARRIER=1` succeed.
-fn push_fdstore_confirmed(fd_name: &str, sess: &LuoSession) -> io::Result<bool> {
-    if !sd_fdstore_enabled() {
-        return Ok(false);
+/// and `$FDSTORE > 0` are both advertised. Distinguishes pre-send disabled state,
+/// `FDSTORE=1` send failure, and post-`FDSTORE=1` `BARRIER=1` confirmation failure.
+fn push_fdstore_confirmed(fd_name: &str, sess: &LuoSession) -> FdstoreOutcome {
+    push_fdstore_confirmed_with(
+        sd_fdstore_enabled,
+        || sd_notify_fdstore(fd_name, sess),
+        || sd_notify_barrier(BARRIER_TIMEOUT),
+    )
+}
+
+fn resolve_fdstore_handoff(hold: bool, outcome: FdstoreOutcome) -> HandoffDecision {
+    match outcome {
+        FdstoreOutcome::Confirmed => HandoffDecision::Confirmed,
+        FdstoreOutcome::NotEnabled if hold => HandoffDecision::HoldLocal,
+        FdstoreOutcome::NotEnabled => HandoffDecision::FailNotEnabled,
+        FdstoreOutcome::BarrierFailed(e) => HandoffDecision::HoldOnFailure(format!(
+            "FDSTORE=1 was sent, but BARRIER=1 confirmation failed ({e})"
+        )),
+        FdstoreOutcome::PushFailed(e) => {
+            HandoffDecision::HoldOnFailure(format!("FDSTORE=1 handoff failed ({e})"))
+        }
     }
-    if !sd_notify_fdstore(fd_name, sess)? {
-        return Ok(false);
-    }
-    if !sd_notify_barrier(BARRIER_TIMEOUT)? {
-        return Ok(false);
-    }
-    Ok(true)
 }
 
 fn hold_forever(sess: LuoSession, _mfd: Option<File>, _pci: Vec<File>) -> ! {
@@ -369,17 +430,24 @@ fn protect_incoming_on_error(
         return err;
     }
     match push_fdstore_confirmed(session_name, &sess) {
-        Ok(true) => {
+        FdstoreOutcome::Confirmed => {
             eprintln!(
                 "LUO-RS WARNING: incoming session '{session_name}' check failed ({err}); pushed session to systemd FDSTORE instead of closing/finishing it"
             );
             return err;
         }
-        Ok(false) => {}
-        Err(push_err) => {
+        FdstoreOutcome::NotEnabled => {}
+        FdstoreOutcome::PushFailed(push_err) => {
             eprintln!(
                 "LUO-RS WARNING: failed to push incoming session '{session_name}' to FDSTORE after error ({push_err})"
             );
+        }
+        FdstoreOutcome::BarrierFailed(barrier_err) => {
+            eprintln!(
+                "LUO-RS WARNING: pushed incoming session '{session_name}' to FDSTORE after error, but BARRIER=1 failed ({barrier_err}); holding session open so preserved cache is not destroyed"
+            );
+            let _ = io::stderr().flush();
+            hold_forever(sess, mfd, Vec::new());
         }
     }
     if hold {
@@ -528,7 +596,7 @@ fn run_systemd_daemon_cycle<O: DaemonOps>(
             eprintln!(
                 "LUO-RS WARNING: incoming session '{kernel_name}' returned ENOENT on RETRIEVE_FD(0x{TOKEN_WARM_MEMFD:x}) (empty session or crash before FDSTOREREMOVE); recovering via cold start"
             );
-            let _ = ops.finish_session(&sess);
+            ops.finish_session(&sess)?;
             drop(sess);
 
             ops.fdstore_remove(session_name)?;
@@ -663,14 +731,22 @@ fn run() -> io::Result<()> {
                 pci_kept.push(pf);
             }
             let (stored, barrier_ok) = if !externally_owned && !flags.hold {
-                let confirmed = push_fdstore_confirmed(session_name, &sess)?;
-                if !confirmed {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "FDSTORE handoff + BARRIER=1 could not be confirmed; pass --hold or enable FileDescriptorStoreMax=",
-                    ));
+                match resolve_fdstore_handoff(false, push_fdstore_confirmed(session_name, &sess)) {
+                    HandoffDecision::Confirmed => (true, true),
+                    HandoffDecision::HoldOnFailure(reason) => {
+                        eprintln!(
+                            "LUO-RS ERROR: {reason} for session '{kernel_name}'; holding session open so preserved files are not dropped"
+                        );
+                        let _ = io::stderr().flush();
+                        hold_forever(sess, Some(mfd), pci_kept);
+                    }
+                    HandoffDecision::HoldLocal | HandoffDecision::FailNotEnabled => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "FDSTORE handoff + BARRIER=1 could not be confirmed; pass --hold or enable FileDescriptorStoreMax=",
+                        ));
+                    }
                 }
-                (true, true)
             } else if externally_owned && flags.barrier {
                 (false, sd_notify_barrier(BARRIER_TIMEOUT)?)
             } else {
@@ -872,13 +948,27 @@ fn run() -> io::Result<()> {
                 println!("LUO-RS: re-preserved PCI device {pci_path} (token=0x{token:x})");
                 pci_kept.push(pf);
             }
-            let stored = push_fdstore_confirmed(session_name, &out_sess)?;
-            if !stored && !flags.hold {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "rearm FDSTORE handoff + BARRIER=1 could not be confirmed; refusing to drop outgoing session without --hold",
-                ));
-            }
+            let stored = match resolve_fdstore_handoff(
+                flags.hold,
+                push_fdstore_confirmed(session_name, &out_sess),
+            ) {
+                HandoffDecision::Confirmed => true,
+                HandoffDecision::HoldLocal => false,
+                HandoffDecision::HoldOnFailure(reason) => {
+                    let hold_note = if flags.hold { " (--hold)" } else { "" };
+                    eprintln!(
+                        "LUO-RS ERROR: {reason} for outgoing session '{kernel_name}'; holding session open{hold_note} so preserved files are not dropped"
+                    );
+                    let _ = io::stderr().flush();
+                    hold_forever(out_sess, Some(mfd), pci_kept);
+                }
+                HandoffDecision::FailNotEnabled => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "rearm FDSTORE handoff + BARRIER=1 could not be confirmed; refusing to drop outgoing session without --hold",
+                    ));
+                }
+            };
             let barrier_ok = stored;
             println!(
                 "\nLUO-RS: REARMED session='{kernel_name}' via={source} fdstore={stored} barrier={barrier_ok} hold={} size={size_mib}MiB sha256={}",
@@ -1029,6 +1119,7 @@ mod tests {
     struct RecordingDaemonOps {
         retrieve_result: std::cell::RefCell<Option<io::Result<File>>>,
         first_preserve_err: std::cell::Cell<Option<i32>>,
+        finish_err: std::cell::Cell<Option<i32>>,
         events: std::cell::RefCell<Vec<String>>,
         next_id: u32,
     }
@@ -1038,9 +1129,15 @@ mod tests {
             Self {
                 retrieve_result: std::cell::RefCell::new(Some(retrieve_result)),
                 first_preserve_err: std::cell::Cell::new(first_preserve_err),
+                finish_err: std::cell::Cell::new(None),
                 events: std::cell::RefCell::new(Vec::new()),
                 next_id: 2,
             }
+        }
+
+        fn with_finish_err(self, errno: i32) -> Self {
+            self.finish_err.set(Some(errno));
+            self
         }
     }
 
@@ -1073,6 +1170,9 @@ mod tests {
 
         fn finish_session(&self, sess: &Self::Session) -> io::Result<()> {
             self.events.borrow_mut().push(format!("finish:{}", sess.id));
+            if let Some(errno) = self.finish_err.take() {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
             Ok(())
         }
 
@@ -1236,6 +1336,105 @@ mod tests {
         assert_eq!(
             ev.as_slice(),
             &[format!("retrieve:1:0x{TOKEN_WARM_MEMFD:x}")]
+        );
+    }
+
+    #[test]
+    fn systemd_daemon_enoent_finish_error_propagates_and_retains_fdstore() {
+        const EBUSY: i32 = 16;
+        let mut ops = RecordingDaemonOps::new(Err(io::Error::from_raw_os_error(ENOENT)), None)
+            .with_finish_err(EBUSY);
+        let init_sess = TestSession {
+            id: 1,
+            name: "warm-cache".to_string(),
+        };
+        let err = run_systemd_daemon_cycle(&mut ops, init_sess, "warm-cache", 1, 1024 * 1024)
+            .expect_err("FINISH failure during ENOENT recovery must propagate");
+        assert_eq!(err.raw_os_error(), Some(EBUSY));
+
+        // Crucially, FDSTOREREMOVE must NEVER run when FINISH failed!
+        let ev = ops.events.borrow();
+        assert_eq!(
+            ev.as_slice(),
+            &[
+                format!("retrieve:1:0x{TOKEN_WARM_MEMFD:x}"),
+                "finish:1".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn fdstore_handoff_holds_on_barrier_failure_and_never_bypasses_hold_flag() {
+        // 1. Both FDSTORE=1 and BARRIER=1 succeed -> Confirmed.
+        let ok = push_fdstore_confirmed_with(|| true, || Ok(true), || Ok(true));
+        assert_eq!(
+            resolve_fdstore_handoff(false, ok),
+            HandoffDecision::Confirmed
+        );
+        let ok_hold = push_fdstore_confirmed_with(|| true, || Ok(true), || Ok(true));
+        assert_eq!(
+            resolve_fdstore_handoff(true, ok_hold),
+            HandoffDecision::Confirmed
+        );
+
+        // 2. FDSTORE=1 sent, BARRIER=1 times out / errors -> MUST hold even without --hold!
+        let barrier_err = push_fdstore_confirmed_with(
+            || true,
+            || Ok(true),
+            || Err(io::Error::new(io::ErrorKind::TimedOut, "barrier timeout")),
+        );
+        assert!(matches!(
+            resolve_fdstore_handoff(false, barrier_err),
+            HandoffDecision::HoldOnFailure(msg) if msg.contains("BARRIER=1")
+        ));
+
+        // 3. FDSTORE=1 sent, BARRIER=1 returns Ok(false) (NOTIFY_SOCKET vanished) -> MUST hold!
+        let barrier_false = push_fdstore_confirmed_with(|| true, || Ok(true), || Ok(false));
+        assert!(matches!(
+            resolve_fdstore_handoff(false, barrier_false),
+            HandoffDecision::HoldOnFailure(msg) if msg.contains("BARRIER=1")
+        ));
+
+        // 4. FDSTORE=1 send fails with --hold set (rearm --hold) -> MUST hold, never bypass --hold!
+        let push_err_hold = push_fdstore_confirmed_with(
+            || true,
+            || Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused")),
+            || unreachable!("barrier must not run after push error"),
+        );
+        assert!(matches!(
+            resolve_fdstore_handoff(true, push_err_hold),
+            HandoffDecision::HoldOnFailure(msg) if msg.contains("FDSTORE=1")
+        ));
+
+        // 5. FDSTORE=1 send fails without --hold -> holds sole local session instead of dropping it.
+        let push_err_nohold = push_fdstore_confirmed_with(
+            || true,
+            || Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe")),
+            || unreachable!("barrier must not run after push error"),
+        );
+        assert!(matches!(
+            resolve_fdstore_handoff(false, push_err_nohold),
+            HandoffDecision::HoldOnFailure(msg) if msg.contains("FDSTORE=1")
+        ));
+
+        // 6. FDSTORE disabled -> HoldLocal when --hold, FailNotEnabled when !--hold.
+        let disabled_hold = push_fdstore_confirmed_with(
+            || false,
+            || unreachable!("must not send when disabled"),
+            || unreachable!("must not wait barrier when disabled"),
+        );
+        assert_eq!(
+            resolve_fdstore_handoff(true, disabled_hold),
+            HandoffDecision::HoldLocal
+        );
+        let disabled_nohold = push_fdstore_confirmed_with(
+            || false,
+            || unreachable!("must not send when disabled"),
+            || unreachable!("must not wait barrier when disabled"),
+        );
+        assert_eq!(
+            resolve_fdstore_handoff(false, disabled_nohold),
+            HandoffDecision::FailNotEnabled
         );
     }
 }

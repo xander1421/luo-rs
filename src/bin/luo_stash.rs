@@ -42,7 +42,14 @@ usage:
   luo-stash unpack-stream <session_name> [--output <path>] [--punch-hole] [--no-finish] [--fdstore] [--require-init-on-free]
   luo-stash pack-file <dir> <out_archive>
   luo-stash unpack-file <in_archive> <out_dir> [--mode-0600]
-  luo-stash verify-file <in_archive>";
+  luo-stash verify-file <in_archive>
+
+notes:
+  --unlink-source  Destructive-streaming mode for disposable staging copies (e.g. CRIU
+                   dumps on noswap tmpfs): unlinks each regular file immediately after
+                   copying and verifying its inode identity to keep peak RAM near 1.0x.
+                   Early files are already deleted if a later file or finalization fails;
+                   never use on irreplaceable original data.";
 
 enum CliError {
     Luopack(LuopackError),
@@ -684,6 +691,10 @@ fn run() -> Result<(), CliError> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE).into());
     }
     match args[1].as_str() {
+        "-h" | "--help" => {
+            println!("{USAGE}");
+            Ok(())
+        }
         "pack-dir" => cmd_pack_dir(&args[2..]),
         "unpack-dir" => cmd_unpack_dir(&args[2..]),
         "pack-stream" => cmd_pack_stream(&args[2..]),

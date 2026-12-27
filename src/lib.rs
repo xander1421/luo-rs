@@ -865,7 +865,7 @@ pub fn shred_memfd(file: &File) -> io::Result<()> {
         let n = ((len - off) as usize).min(WINDOW);
         // SAFETY: Caller exclusively owns this unsealed memfd and `off` is 4 MiB page-aligned.
         let mut map = unsafe { MappedMemfd::map(file, off, n, true) }?;
-        let _ = map.madvise_dontdump();
+        map.madvise_dontdump()?;
         if let Some(slice) = map.as_mut_slice() {
             zeroize_bytes(slice);
         }
@@ -1861,6 +1861,13 @@ mod tests {
         shred_memfd(&f).expect("shred_memfd");
         assert_eq!(f.metadata().unwrap().blocks(), 0);
         assert_eq!(f.metadata().unwrap().len(), 1024 * 1024);
+
+        // Also verify sub-page unaligned length succeeds with mandatory MADV_DONTDUMP.
+        let mut small = create_memfd("shred-small-test").expect("small memfd");
+        small.write_all(b"secret-13byte").unwrap();
+        shred_memfd(&small).expect("shred small memfd");
+        assert_eq!(small.metadata().unwrap().blocks(), 0);
+        assert_eq!(small.metadata().unwrap().len(), 13);
 
         // Verify MADV_DONTDUMP helper succeeds on a real mapped memfd.
         // SAFETY: Fresh unshared memfd of length 1 MiB, sole live mapping.

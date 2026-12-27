@@ -35,8 +35,8 @@ use std::fs::{File, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 pub const LUOPACK_MAGIC: &[u8; 8] = b"LUOPACK1";
 pub const LUOPACK_VERSION: u32 = 1;
@@ -65,12 +65,19 @@ const EINTR: i32 = 4;
 const EEXIST: i32 = 17;
 const ENOTDIR: i32 = 20;
 const ELOOP: i32 = 40;
+const AT_REMOVEDIR: i32 = 0x200;
 
 unsafe extern "C" {
     fn open(pathname: *const core::ffi::c_char, flags: i32, ...) -> i32;
     fn openat(dirfd: i32, pathname: *const core::ffi::c_char, flags: i32, ...) -> i32;
-    fn mkdir(pathname: *const core::ffi::c_char, mode: u32) -> i32;
     fn mkdirat(dirfd: i32, pathname: *const core::ffi::c_char, mode: u32) -> i32;
+    fn linkat(
+        olddirfd: i32,
+        oldpath: *const core::ffi::c_char,
+        newdirfd: i32,
+        newpath: *const core::ffi::c_char,
+        flags: i32,
+    ) -> i32;
     fn renameat(
         olddirfd: i32,
         oldpath: *const core::ffi::c_char,
@@ -206,8 +213,13 @@ pub struct PackDirOptions {
     /// Seal the output `memfd` immutable (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`).
     /// Set to `false` (`--unsealed`) when post-restore `--punch-hole` streaming is needed.
     pub seal: bool,
-    /// Unlink each regular file from `src_dir` immediately after copying and verifying it into
-    /// the `memfd` so tmpfs source dumps avoid 2x RAM spikes.
+    /// Destructive-streaming mode for disposable staging copies (such as CRIU dumps on
+    /// `noswap` tmpfs): unlinks each regular file immediately after copying, hashing, and
+    /// verifying its `(st_dev, st_ino)` identity against the open file descriptor so 10+ GiB
+    /// dumps stay near 1.0x peak RAM.
+    ///
+    /// Because early files are already removed if a later file or archive finalization fails,
+    /// never enable this on irreplaceable originals.
     pub unlink_source: bool,
 }
 
@@ -250,10 +262,12 @@ pub struct UnpackOptions {
 /// File permission policy when extracting a verified `LUOPACK1` archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractMode {
-    /// Create `out_dir` and subdirectories `0700`, stage temp files `0600`, then apply each
-    /// entry's clamped regular-file mode (`0o0777`, never SUID/SGID/sticky) before atomic rename.
+    /// Enforce `0700` on `out_dir` and every target subdirectory (including pre-existing
+    /// directories), stage files `0600` inside a private `0700` staging tree, then apply each
+    /// entry's clamped regular-file mode (`0o0777`, never SUID/SGID/sticky) before atomic commit.
     PreserveClamped,
-    /// Create `out_dir` and subdirectories `0700` and clamp every extracted file strictly to `0600`.
+    /// Enforce `0700` on `out_dir` and every target subdirectory (including pre-existing
+    /// directories) and clamp every extracted file strictly to `0600`.
     Force0600,
 }
 
@@ -329,13 +343,6 @@ pub fn validate_rel_path(path: &str) -> Result<(), LuopackError> {
     Ok(())
 }
 
-fn path_to_cstring(path: &Path) -> Result<CString, LuopackError> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| LuopackError::InvalidPath {
-        path: path.to_string_lossy().into_owned(),
-        reason: "NUL byte in filesystem path",
-    })
-}
-
 fn str_to_cstring(s: &str) -> Result<CString, LuopackError> {
     CString::new(s.as_bytes()).map_err(|_| LuopackError::InvalidPath {
         path: s.replace('\0', "\\0"),
@@ -398,17 +405,105 @@ fn probe_at_nofollow(dir_fd: RawFd, name: &CString) -> io::Result<Option<std::fs
 
 fn open_dir_nofollow(path: &Path, label: &str) -> Result<File, LuopackError> {
     let clean = strip_trailing_slashes(path);
-    match open_path_raw(&clean, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) {
-        Ok(f) => Ok(f),
-        Err(e) if e.raw_os_error() == Some(ELOOP) => Err(LuopackError::UnsafeFilesystem(format!(
-            "refusing symlink at {label} '{}'",
-            clean.display()
-        ))),
-        Err(e) if e.raw_os_error() == Some(ENOTDIR) => Err(LuopackError::UnsafeFilesystem(
-            format!("{label} '{}' is not a directory", clean.display()),
-        )),
-        Err(e) => Err(LuopackError::Io(e)),
+    if clean.as_os_str().is_empty() {
+        return Err(LuopackError::InvalidPath {
+            path: String::new(),
+            reason: "empty directory path",
+        });
     }
+    let mut cur: Option<File> = None;
+    for comp in clean.components() {
+        match comp {
+            Component::RootDir => {
+                cur = Some(
+                    open_path_raw(Path::new("/"), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+                        .map_err(LuopackError::Io)?,
+                );
+            }
+            Component::CurDir => {
+                if cur.is_none() {
+                    cur = Some(
+                        open_path_raw(
+                            Path::new("."),
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                            0,
+                        )
+                        .map_err(LuopackError::Io)?,
+                    );
+                }
+            }
+            Component::ParentDir => {
+                let base = match cur {
+                    Some(f) => f,
+                    None => open_path_raw(
+                        Path::new("."),
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                        0,
+                    )
+                    .map_err(LuopackError::Io)?,
+                };
+                let cname = CString::new("..").expect("valid CString");
+                let next = openat_raw(
+                    base.as_raw_fd(),
+                    &cname,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                    0,
+                )
+                .map_err(LuopackError::Io)?;
+                cur = Some(next);
+            }
+            Component::Normal(os_comp) => {
+                let base = match cur {
+                    Some(f) => f,
+                    None => open_path_raw(
+                        Path::new("."),
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                        0,
+                    )
+                    .map_err(LuopackError::Io)?,
+                };
+                let cname =
+                    CString::new(os_comp.as_bytes()).map_err(|_| LuopackError::InvalidPath {
+                        path: clean.to_string_lossy().into_owned(),
+                        reason: "NUL byte in directory path",
+                    })?;
+                let next = openat_raw(
+                    base.as_raw_fd(),
+                    &cname,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                    0,
+                )
+                .map_err(|e| {
+                    if e.raw_os_error() == Some(ELOOP) {
+                        LuopackError::UnsafeFilesystem(format!(
+                            "refusing symlink component '{}' in {label} '{}'",
+                            Path::new(os_comp).display(),
+                            clean.display()
+                        ))
+                    } else if e.raw_os_error() == Some(ENOTDIR) {
+                        LuopackError::UnsafeFilesystem(format!(
+                            "non-directory component '{}' in {label} '{}'",
+                            Path::new(os_comp).display(),
+                            clean.display()
+                        ))
+                    } else {
+                        LuopackError::Io(e)
+                    }
+                })?;
+                cur = Some(next);
+            }
+            Component::Prefix(_) => {
+                return Err(LuopackError::InvalidPath {
+                    path: clean.to_string_lossy().into_owned(),
+                    reason: "unsupported path prefix",
+                });
+            }
+        }
+    }
+    cur.ok_or_else(|| LuopackError::InvalidPath {
+        path: clean.to_string_lossy().into_owned(),
+        reason: "empty directory path",
+    })
 }
 
 struct UnlinkGuard {
@@ -469,6 +564,8 @@ struct PendingEntry {
     rel_path: String,
     mode: u32,
     expected_len: u64,
+    dev: u64,
+    ino: u64,
 }
 
 fn walk_source_dir(
@@ -546,6 +643,8 @@ fn walk_source_dir(
                 rel_path,
                 mode: clamp_regular_mode(meta.mode()),
                 expected_len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
             });
         } else {
             return Err(LuopackError::UnsafeFilesystem(format!(
@@ -751,6 +850,36 @@ fn ensure_unsealed_for_punch_hole(file: &File) -> Result<(), LuopackError> {
     Ok(())
 }
 
+fn verify_and_unlink_matching_file(
+    parent_fd: RawFd,
+    leaf_c: &CString,
+    src_file: &File,
+    rel_path: &str,
+) -> Result<(), LuopackError> {
+    let src_meta = src_file.metadata()?;
+    let Some(entry_meta) = probe_at_nofollow(parent_fd, leaf_c)? else {
+        return Err(LuopackError::UnsafeFilesystem(format!(
+            "refusing to unlink '{rel_path}': directory entry vanished before unlink"
+        )));
+    };
+    if !entry_meta.file_type().is_file()
+        || entry_meta.dev() != src_meta.dev()
+        || entry_meta.ino() != src_meta.ino()
+    {
+        return Err(LuopackError::UnsafeFilesystem(format!(
+            "refusing to unlink '{rel_path}': directory entry identity changed while packing"
+        )));
+    }
+    // SAFETY: `parent_fd` is an `O_NOFOLLOW`-verified open directory descriptor, `leaf_c` is a
+    // validated single path component C string, and `src_file` stays open across the `(dev, ino)`
+    // verification and `unlinkat` so its inode cannot be recycled before removal.
+    let rc = unsafe { unlinkat(parent_fd, leaf_c.as_ptr(), 0) };
+    if rc < 0 {
+        return Err(LuopackError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 fn pack_dir_write_with_options(
     src_dir: &Path,
     dst: &mut File,
@@ -800,6 +929,13 @@ fn pack_dir_write_with_options(
     for p in pending {
         let (mut src_file, parent_holder, leaf_c) =
             open_rel_regular_file_with_parent(root_fd.as_raw_fd(), &p.rel_path)?;
+        let open_meta = src_file.metadata()?;
+        if open_meta.dev() != p.dev || open_meta.ino() != p.ino {
+            return Err(LuopackError::UnsafeFilesystem(format!(
+                "source file '{}' changed identity between scan and open",
+                p.rel_path
+            )));
+        }
 
         let mut entry_hasher = Sha256::new();
         let mut copied: u64 = 0;
@@ -828,18 +964,13 @@ fn pack_dir_write_with_options(
         }
         let payload_sha256 = entry_hasher.finalize();
 
-        drop(src_file);
         if unlink_source {
             let parent_fd = parent_holder
                 .as_ref()
                 .map_or(root_fd.as_raw_fd(), |f| f.as_raw_fd());
-            // SAFETY: `parent_fd` is an `O_NOFOLLOW`-verified open directory descriptor and
-            // `leaf_c` is a validated single path component C string.
-            let rc = unsafe { unlinkat(parent_fd, leaf_c.as_ptr(), 0) };
-            if rc < 0 {
-                return Err(LuopackError::Io(io::Error::last_os_error()));
-            }
+            verify_and_unlink_matching_file(parent_fd, &leaf_c, &src_file, &p.rel_path)?;
         }
+        drop(src_file);
         drop(parent_holder);
 
         entries.push(EntryMeta {
@@ -1567,20 +1698,37 @@ pub fn verify_archive_path(in_archive: &Path) -> Result<PackSummary, LuopackErro
 
 fn open_archive_input_file(in_archive: &Path) -> Result<File, LuopackError> {
     let clean = strip_trailing_slashes(in_archive);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&clean)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(ELOOP) {
-                LuopackError::UnsafeFilesystem(format!(
-                    "refusing symlink at archive input '{}'",
-                    clean.display()
-                ))
-            } else {
-                LuopackError::Io(e)
-            }
-        })?;
+    let Some(leaf_os) = clean.file_name() else {
+        return Err(LuopackError::InvalidPath {
+            path: clean.to_string_lossy().into_owned(),
+            reason: "archive input path missing filename",
+        });
+    };
+    let parent_path = match clean.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_fd = open_dir_nofollow(parent_path, "archive input parent directory")?;
+    let leaf_c = CString::new(leaf_os.as_bytes()).map_err(|_| LuopackError::InvalidPath {
+        path: clean.to_string_lossy().into_owned(),
+        reason: "NUL byte in archive input filename",
+    })?;
+    let file = openat_raw(
+        parent_fd.as_raw_fd(),
+        &leaf_c,
+        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+        0,
+    )
+    .map_err(|e| {
+        if e.raw_os_error() == Some(ELOOP) {
+            LuopackError::UnsafeFilesystem(format!(
+                "refusing symlink at archive input '{}'",
+                clean.display()
+            ))
+        } else {
+            LuopackError::Io(e)
+        }
+    })?;
     if !file.metadata()?.file_type().is_file() {
         return Err(LuopackError::UnsafeFilesystem(format!(
             "archive input '{}' is not a regular file",
@@ -1646,36 +1794,82 @@ fn preflight_existing_tree(root_dir_fd: RawFd, entries: &[EntryMeta]) -> Result<
     Ok(())
 }
 
-fn ensure_out_dir(out_dir: &Path, entries: &[EntryMeta]) -> Result<File, LuopackError> {
-    let clean = strip_trailing_slashes(out_dir);
-    let cpath = path_to_cstring(&clean)?;
-    // SAFETY: `cpath` is a valid NUL-terminated C string.
-    let mk_rc = unsafe { mkdir(cpath.as_ptr(), 0o700) };
-    if mk_rc == 0 {
-        let dir_fd = open_dir_nofollow(&clean, "output directory")?;
-        dir_fd.set_permissions(Permissions::from_mode(0o700))?;
-        return Ok(dir_fd);
-    }
-    let mk_err = io::Error::last_os_error();
-    if mk_err.raw_os_error() != Some(EEXIST) {
-        return Err(LuopackError::Io(mk_err));
-    }
-    let dir_fd = open_dir_nofollow(&clean, "output directory")?;
-    preflight_existing_tree(dir_fd.as_raw_fd(), entries)?;
-    Ok(dir_fd)
+enum OutDirTarget {
+    /// `out_dir` does not exist yet; `parent_fd` is its `O_NOFOLLOW`-verified parent directory
+    /// and `leaf` is its validated single-component directory name.
+    Missing { parent_fd: File, leaf: CString },
+    /// `out_dir` already exists as an `O_NOFOLLOW`-verified directory.
+    Existing(File),
 }
 
-fn ensure_parent_dir(
+fn resolve_out_dir_target(out_dir: &Path) -> Result<OutDirTarget, LuopackError> {
+    let clean = strip_trailing_slashes(out_dir);
+    if let Some(leaf_os) = clean.file_name() {
+        let parent_path = match clean.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let parent_fd = open_dir_nofollow(parent_path, "output parent directory")?;
+        let leaf = CString::new(leaf_os.as_bytes()).map_err(|_| LuopackError::InvalidPath {
+            path: clean.to_string_lossy().into_owned(),
+            reason: "NUL byte in output directory name",
+        })?;
+        match probe_at_nofollow(parent_fd.as_raw_fd(), &leaf)? {
+            None => Ok(OutDirTarget::Missing { parent_fd, leaf }),
+            Some(meta) if meta.file_type().is_symlink() => Err(LuopackError::UnsafeFilesystem(
+                format!("refusing symlink at output directory '{}'", clean.display()),
+            )),
+            Some(meta) if !meta.file_type().is_dir() => Err(LuopackError::UnsafeFilesystem(
+                format!("output directory '{}' is not a directory", clean.display()),
+            )),
+            Some(_) => {
+                let dir_fd = openat_raw(
+                    parent_fd.as_raw_fd(),
+                    &leaf,
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                    0,
+                )
+                .map_err(|e| {
+                    if e.raw_os_error() == Some(ELOOP) {
+                        LuopackError::UnsafeFilesystem(format!(
+                            "refusing symlink at output directory '{}'",
+                            clean.display()
+                        ))
+                    } else if e.raw_os_error() == Some(ENOTDIR) {
+                        LuopackError::UnsafeFilesystem(format!(
+                            "output directory '{}' is not a directory",
+                            clean.display()
+                        ))
+                    } else {
+                        LuopackError::Io(e)
+                    }
+                })?;
+                Ok(OutDirTarget::Existing(dir_fd))
+            }
+        }
+    } else {
+        let dir_fd = open_dir_nofollow(&clean, "output directory")?;
+        Ok(OutDirTarget::Existing(dir_fd))
+    }
+}
+
+fn ensure_dir_chain<'a>(
     root_dir_fd: RawFd,
-    rel_path: &str,
-) -> Result<(Option<File>, &str), LuopackError> {
+    rel_path: &'a str,
+    created_dirs: &mut Vec<String>,
+) -> Result<(Option<File>, &'a str), LuopackError> {
     let mut parts = rel_path.split('/').peekable();
     let mut owned_dir: Option<File> = None;
     let mut cur_fd = root_dir_fd;
+    let mut dir_rel = String::new();
     while let Some(comp) = parts.next() {
         if parts.peek().is_none() {
             return Ok((owned_dir, comp));
         }
+        if !dir_rel.is_empty() {
+            dir_rel.push('/');
+        }
+        dir_rel.push_str(comp);
         let cname = str_to_cstring(comp)?;
         let next = match openat_raw(
             cur_fd,
@@ -1683,11 +1877,17 @@ fn ensure_parent_dir(
             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
             0,
         ) {
-            Ok(f) => f,
+            Ok(f) => {
+                // Always enforce 0700 even on pre-existing intermediate directories.
+                f.set_permissions(Permissions::from_mode(0o700))?;
+                f
+            }
             Err(e) if e.raw_os_error() == Some(ENOENT) => {
                 // SAFETY: `cur_fd` is an open directory FD and `cname` is a valid C string.
                 let rc = unsafe { mkdirat(cur_fd, cname.as_ptr(), 0o700) };
-                if rc < 0 {
+                if rc == 0 {
+                    created_dirs.push(dir_rel.clone());
+                } else {
                     let err = io::Error::last_os_error();
                     if err.raw_os_error() != Some(EEXIST) {
                         return Err(LuopackError::Io(err));
@@ -1727,6 +1927,453 @@ fn ensure_parent_dir(
     })
 }
 
+fn open_parent_dir_existing(
+    root_dir_fd: RawFd,
+    rel_path: &str,
+) -> Result<(Option<File>, &str), LuopackError> {
+    let mut parts = rel_path.split('/').peekable();
+    let mut owned_dir: Option<File> = None;
+    let mut cur_fd = root_dir_fd;
+    while let Some(comp) = parts.next() {
+        if parts.peek().is_none() {
+            return Ok((owned_dir, comp));
+        }
+        let cname = str_to_cstring(comp)?;
+        let next = openat_raw(
+            cur_fd,
+            &cname,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            0,
+        )
+        .map_err(|e| {
+            if e.raw_os_error() == Some(ELOOP) || e.raw_os_error() == Some(ENOTDIR) {
+                LuopackError::UnsafeFilesystem(format!(
+                    "refusing symlink or non-directory component '{comp}' in '{rel_path}'"
+                ))
+            } else {
+                LuopackError::Io(e)
+            }
+        })?;
+        cur_fd = next.as_raw_fd();
+        owned_dir = Some(next);
+    }
+    Err(LuopackError::InvalidPath {
+        path: rel_path.to_string(),
+        reason: "empty path",
+    })
+}
+
+fn create_unique_stage_dir(
+    parent_fd: RawFd,
+    avoid_top_names: &BTreeSet<&str>,
+) -> Result<(File, CString), LuopackError> {
+    let pid = std::process::id();
+    for attempt in 0..1024u32 {
+        let raw = format!(".luopack.stage.{pid}.{attempt}");
+        if avoid_top_names.contains(raw.as_str()) {
+            continue;
+        }
+        let cname = str_to_cstring(&raw)?;
+        // SAFETY: `parent_fd` is an open directory FD and `cname` is a valid C string.
+        let rc = unsafe { mkdirat(parent_fd, cname.as_ptr(), 0o700) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(EEXIST) {
+                continue;
+            }
+            return Err(LuopackError::Io(err));
+        }
+        let dir = openat_raw(
+            parent_fd,
+            &cname,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            0,
+        )
+        .map_err(|e| {
+            // SAFETY: `parent_fd` is open and `cname` is a valid C string.
+            let _ = unsafe { unlinkat(parent_fd, cname.as_ptr(), AT_REMOVEDIR) };
+            LuopackError::Io(e)
+        })?;
+        dir.set_permissions(Permissions::from_mode(0o700))?;
+        return Ok((dir, cname));
+    }
+    Err(LuopackError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique staging directory",
+    )))
+}
+
+fn remove_tracked_subtree(root_fd: RawFd, files: &mut Vec<String>, dirs: &mut Vec<String>) {
+    for rel in files.drain(..).rev() {
+        if let Ok((parent_holder, leaf)) = open_parent_dir_existing(root_fd, &rel)
+            && let Ok(leaf_c) = str_to_cstring(leaf)
+        {
+            let pfd = parent_holder.as_ref().map_or(root_fd, |f| f.as_raw_fd());
+            // SAFETY: `pfd` is an open `O_NOFOLLOW` directory FD and `leaf_c` is a valid C string.
+            let _ = unsafe { unlinkat(pfd, leaf_c.as_ptr(), 0) };
+        }
+    }
+    for rel in dirs.drain(..).rev() {
+        if let Ok((parent_holder, leaf)) = open_parent_dir_existing(root_fd, &rel)
+            && let Ok(leaf_c) = str_to_cstring(leaf)
+        {
+            let pfd = parent_holder.as_ref().map_or(root_fd, |f| f.as_raw_fd());
+            // SAFETY: `pfd` is an open `O_NOFOLLOW` directory FD and `leaf_c` is a valid C string.
+            let _ = unsafe { unlinkat(pfd, leaf_c.as_ptr(), AT_REMOVEDIR) };
+        }
+    }
+}
+
+/// RAII staging directory used when `out_dir` does not exist yet. Cleans up all staged
+/// files and subdirectories on drop unless disarmed after atomic `renameat`.
+struct StageDir {
+    parent_fd: RawFd,
+    name: CString,
+    fd: Option<File>,
+    files: Vec<String>,
+    dirs: Vec<String>,
+    armed: bool,
+}
+
+impl StageDir {
+    fn create(parent_fd: RawFd) -> Result<Self, LuopackError> {
+        let (dir, name) = create_unique_stage_dir(parent_fd, &BTreeSet::new())?;
+        Ok(Self {
+            parent_fd,
+            name,
+            fd: Some(dir),
+            files: Vec::new(),
+            dirs: Vec::new(),
+            armed: true,
+        })
+    }
+
+    fn raw_fd(&self) -> RawFd {
+        self.fd.as_ref().expect("stage dir open").as_raw_fd()
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(ref fd) = self.fd {
+                remove_tracked_subtree(fd.as_raw_fd(), &mut self.files, &mut self.dirs);
+            }
+            self.fd.take();
+            // SAFETY: Caller declares `parent_fd` before `StageDir`, so `self.parent_fd` outlives
+            // this drop; `self.name` is a valid C string.
+            let _ = unsafe { unlinkat(self.parent_fd, self.name.as_ptr(), AT_REMOVEDIR) };
+        }
+    }
+}
+
+/// RAII staging area (`new/` + `bak/`) inside a pre-existing `out_dir` so all writes,
+/// checksum verification, and permissions complete before any target entry is touched,
+/// and Phase 2 commit failures can restore replaced files and remove newly created entries.
+struct OverlayStage {
+    parent_fd: RawFd,
+    name: CString,
+    stage_fd: Option<File>,
+    new_fd: Option<File>,
+    bak_fd: Option<File>,
+    new_files: Vec<String>,
+    new_dirs: Vec<String>,
+    bak_files: Vec<String>,
+    bak_dirs: Vec<String>,
+    cleaned: bool,
+}
+
+impl OverlayStage {
+    fn create(parent_fd: RawFd, avoid_top_names: &BTreeSet<&str>) -> Result<Self, LuopackError> {
+        let (stage_fd, name) = create_unique_stage_dir(parent_fd, avoid_top_names)?;
+        let mut this = Self {
+            parent_fd,
+            name,
+            stage_fd: Some(stage_fd),
+            new_fd: None,
+            bak_fd: None,
+            new_files: Vec::new(),
+            new_dirs: Vec::new(),
+            bak_files: Vec::new(),
+            bak_dirs: Vec::new(),
+            cleaned: false,
+        };
+        let sfd = this.stage_fd.as_ref().expect("stage open").as_raw_fd();
+        let new_c = CString::new("new").expect("valid CString");
+        let bak_c = CString::new("bak").expect("valid CString");
+        // SAFETY: `sfd` is an open directory FD and `new_c`/`bak_c` are valid C strings.
+        if unsafe { mkdirat(sfd, new_c.as_ptr(), 0o700) } < 0 {
+            return Err(LuopackError::Io(io::Error::last_os_error()));
+        }
+        let new_fd = openat_raw(
+            sfd,
+            &new_c,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            0,
+        )?;
+        new_fd.set_permissions(Permissions::from_mode(0o700))?;
+        this.new_fd = Some(new_fd);
+
+        // SAFETY: `sfd` is an open directory FD and `bak_c` is a valid C string.
+        if unsafe { mkdirat(sfd, bak_c.as_ptr(), 0o700) } < 0 {
+            return Err(LuopackError::Io(io::Error::last_os_error()));
+        }
+        let bak_fd = openat_raw(
+            sfd,
+            &bak_c,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            0,
+        )?;
+        bak_fd.set_permissions(Permissions::from_mode(0o700))?;
+        this.bak_fd = Some(bak_fd);
+        Ok(this)
+    }
+
+    fn new_raw_fd(&self) -> RawFd {
+        self.new_fd.as_ref().expect("new dir open").as_raw_fd()
+    }
+
+    fn bak_raw_fd(&self) -> RawFd {
+        self.bak_fd.as_ref().expect("bak dir open").as_raw_fd()
+    }
+
+    fn cleanup_inner(&mut self) -> io::Result<()> {
+        if self.cleaned {
+            return Ok(());
+        }
+        self.cleaned = true;
+        if let Some(ref nfd) = self.new_fd {
+            remove_tracked_subtree(nfd.as_raw_fd(), &mut self.new_files, &mut self.new_dirs);
+        }
+        if let Some(ref bfd) = self.bak_fd {
+            remove_tracked_subtree(bfd.as_raw_fd(), &mut self.bak_files, &mut self.bak_dirs);
+        }
+        self.new_fd.take();
+        self.bak_fd.take();
+        if let Some(ref sfd) = self.stage_fd {
+            let new_c = CString::new("new").expect("valid CString");
+            let bak_c = CString::new("bak").expect("valid CString");
+            // SAFETY: `sfd` is open and `new_c`/`bak_c` are valid C strings.
+            let _ = unsafe { unlinkat(sfd.as_raw_fd(), new_c.as_ptr(), AT_REMOVEDIR) };
+            // SAFETY: `sfd` is open and `bak_c` is a valid C string.
+            let _ = unsafe { unlinkat(sfd.as_raw_fd(), bak_c.as_ptr(), AT_REMOVEDIR) };
+        }
+        self.stage_fd.take();
+        // SAFETY: Caller declares `root_dir` before `OverlayStage`, so `self.parent_fd` outlives
+        // this cleanup; `self.name` is a valid C string.
+        let rc = unsafe { unlinkat(self.parent_fd, self.name.as_ptr(), AT_REMOVEDIR) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ENOENT) {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup_now(mut self) -> Result<(), LuopackError> {
+        self.cleanup_inner().map_err(LuopackError::Io)
+    }
+}
+
+impl Drop for OverlayStage {
+    fn drop(&mut self) {
+        let _ = self.cleanup_inner();
+    }
+}
+
+fn stage_all_entries(
+    stage_root_fd: RawFd,
+    reader: &mut ArchiveReader<'_>,
+    puncher: &mut HolePunchTracker,
+    summary: &PackSummary,
+    mode: ExtractMode,
+    staged_files: &mut Vec<String>,
+    staged_dirs: &mut Vec<String>,
+) -> Result<(), LuopackError> {
+    let payload_start = (HEADER_LEN as u64)
+        .checked_add(summary.entry_table_len)
+        .ok_or(LuopackError::IntegerOverflow("payload_start"))?;
+
+    for entry in &summary.entries {
+        let (parent_holder, leaf) = ensure_dir_chain(stage_root_fd, &entry.path, staged_dirs)?;
+        let parent_fd = parent_holder
+            .as_ref()
+            .map_or(stage_root_fd, |f| f.as_raw_fd());
+        let leaf_c = str_to_cstring(leaf)?;
+
+        let mut dst_file = openat_raw(
+            parent_fd,
+            &leaf_c,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o600,
+        )?;
+        staged_files.push(entry.path.clone());
+
+        let entry_start = payload_start
+            .checked_add(entry.payload_offset)
+            .ok_or(LuopackError::IntegerOverflow("entry payload start"))?;
+        reader.seek_to(entry_start)?;
+
+        let mut write_hasher = Sha256::new();
+        reader.stream_range_with_punch(entry.payload_len, puncher, |chunk| {
+            write_hasher.update(chunk);
+            dst_file.write_all(chunk)?;
+            Ok(())
+        })?;
+        let written_sha = write_hasher.finalize();
+        if written_sha != entry.payload_sha256 {
+            return Err(LuopackError::ChecksumMismatch {
+                context: format!("extract verification of '{}'", entry.path),
+                expected: entry.payload_sha256,
+                actual: written_sha,
+            });
+        }
+
+        let target_mode = match mode {
+            ExtractMode::PreserveClamped => clamp_regular_mode(entry.mode),
+            ExtractMode::Force0600 => 0o600,
+        };
+        dst_file.set_permissions(Permissions::from_mode(target_mode))?;
+        drop(dst_file);
+        drop(parent_holder);
+    }
+
+    reader.punch_remaining(puncher)?;
+    Ok(())
+}
+
+fn commit_overlay_into_dir(
+    root_dir_fd: RawFd,
+    overlay: &mut OverlayStage,
+    entries: &[EntryMeta],
+) -> Result<(), LuopackError> {
+    let mut created_target_dirs: Vec<String> = Vec::new();
+    let mut committed: Vec<(String, bool)> = Vec::with_capacity(entries.len());
+    let new_fd = overlay.new_raw_fd();
+    let bak_fd = overlay.bak_raw_fd();
+
+    let commit_res: Result<(), LuopackError> = (|| {
+        for entry in entries {
+            let (target_parent_holder, leaf) =
+                ensure_dir_chain(root_dir_fd, &entry.path, &mut created_target_dirs)?;
+            let target_parent_fd = target_parent_holder
+                .as_ref()
+                .map_or(root_dir_fd, |f| f.as_raw_fd());
+            let leaf_c = str_to_cstring(leaf)?;
+
+            let existed_as_file = match probe_at_nofollow(target_parent_fd, &leaf_c)? {
+                None => false,
+                Some(meta) if meta.file_type().is_symlink() => {
+                    return Err(LuopackError::UnsafeFilesystem(format!(
+                        "refusing pre-existing symlink at target '{}'",
+                        entry.path
+                    )));
+                }
+                Some(meta) if !meta.file_type().is_file() => {
+                    return Err(LuopackError::UnsafeFilesystem(format!(
+                        "refusing non-regular existing target '{}'",
+                        entry.path
+                    )));
+                }
+                Some(_) => true,
+            };
+
+            let mut backed_up = false;
+            if existed_as_file {
+                let (bak_parent_holder, _) =
+                    ensure_dir_chain(bak_fd, &entry.path, &mut overlay.bak_dirs)?;
+                let bak_parent_fd = bak_parent_holder.as_ref().map_or(bak_fd, |f| f.as_raw_fd());
+                // SAFETY: Both directory FDs are open `O_NOFOLLOW` descriptors and `leaf_c` is a
+                // valid NUL-terminated C string.
+                let lrc = unsafe {
+                    linkat(
+                        target_parent_fd,
+                        leaf_c.as_ptr(),
+                        bak_parent_fd,
+                        leaf_c.as_ptr(),
+                        0,
+                    )
+                };
+                if lrc == 0 {
+                    overlay.bak_files.push(entry.path.clone());
+                    backed_up = true;
+                }
+                drop(bak_parent_holder);
+            }
+
+            let (new_parent_holder, _) = open_parent_dir_existing(new_fd, &entry.path)?;
+            let new_parent_fd = new_parent_holder.as_ref().map_or(new_fd, |f| f.as_raw_fd());
+
+            // SAFETY: Both directory FDs are open `O_NOFOLLOW` descriptors and `leaf_c` is a
+            // valid NUL-terminated C string.
+            let rrc = unsafe {
+                renameat(
+                    new_parent_fd,
+                    leaf_c.as_ptr(),
+                    target_parent_fd,
+                    leaf_c.as_ptr(),
+                )
+            };
+            if rrc < 0 {
+                return Err(LuopackError::Io(io::Error::last_os_error()));
+            }
+            committed.push((entry.path.clone(), backed_up));
+            drop(new_parent_holder);
+            drop(target_parent_holder);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = commit_res {
+        for (rel, backed_up) in committed.into_iter().rev() {
+            if let Ok((target_parent_holder, leaf)) = open_parent_dir_existing(root_dir_fd, &rel)
+                && let Ok(leaf_c) = str_to_cstring(leaf)
+            {
+                let target_parent_fd = target_parent_holder
+                    .as_ref()
+                    .map_or(root_dir_fd, |f| f.as_raw_fd());
+                if backed_up {
+                    if let Ok((bak_parent_holder, _)) = open_parent_dir_existing(bak_fd, &rel) {
+                        let bak_parent_fd =
+                            bak_parent_holder.as_ref().map_or(bak_fd, |f| f.as_raw_fd());
+                        // SAFETY: Both directory FDs are open and `leaf_c` is a valid C string.
+                        let _ = unsafe {
+                            renameat(
+                                bak_parent_fd,
+                                leaf_c.as_ptr(),
+                                target_parent_fd,
+                                leaf_c.as_ptr(),
+                            )
+                        };
+                    }
+                } else {
+                    // SAFETY: `target_parent_fd` is open and `leaf_c` is a valid C string.
+                    let _ = unsafe { unlinkat(target_parent_fd, leaf_c.as_ptr(), 0) };
+                }
+            }
+        }
+        for dir_rel in created_target_dirs.into_iter().rev() {
+            if let Ok((parent_holder, leaf)) = open_parent_dir_existing(root_dir_fd, &dir_rel)
+                && let Ok(leaf_c) = str_to_cstring(leaf)
+            {
+                let parent_fd = parent_holder
+                    .as_ref()
+                    .map_or(root_dir_fd, |f| f.as_raw_fd());
+                // SAFETY: `parent_fd` is open and `leaf_c` is a valid C string.
+                let _ = unsafe { unlinkat(parent_fd, leaf_c.as_ptr(), AT_REMOVEDIR) };
+            }
+        }
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 /// Pre-flight check and full SHA-256 verification before extracting a directory archive.
 /// Safe to run BEFORE `LIVEUPDATE_SESSION_FINISH` in `--punch-hole` mode (O(1) RAM).
 pub fn preflight_unpack_dir(
@@ -1740,30 +2387,22 @@ pub fn preflight_unpack_dir(
     let mut reader = ArchiveReader::from_file(src)?;
     let summary = verify_reader(&mut reader)?;
 
-    // If `out_dir` already exists, verify no symlink/type collisions BEFORE session finish.
-    let clean = strip_trailing_slashes(out_dir);
-    match open_path_raw(&clean, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0) {
-        Ok(dir_fd) => preflight_existing_tree(dir_fd.as_raw_fd(), &summary.entries)?,
-        Err(e) if e.raw_os_error() == Some(ENOENT) => {}
-        Err(e) if e.raw_os_error() == Some(ELOOP) => {
-            return Err(LuopackError::UnsafeFilesystem(format!(
-                "refusing symlink at output directory '{}'",
-                clean.display()
-            )));
-        }
-        Err(e) if e.raw_os_error() == Some(ENOTDIR) => {
-            return Err(LuopackError::UnsafeFilesystem(format!(
-                "output directory '{}' is not a directory",
-                clean.display()
-            )));
-        }
-        Err(e) => return Err(LuopackError::Io(e)),
+    // Always verify every parent component with O_NOFOLLOW; if `out_dir` already exists,
+    // also verify no symlink/type collisions BEFORE session finish.
+    if let OutDirTarget::Existing(dir_fd) = resolve_out_dir_target(out_dir)? {
+        preflight_existing_tree(dir_fd.as_raw_fd(), &summary.entries)?;
     }
     Ok(summary)
 }
 
 /// Extract an already-preflighted `LUOPACK1` archive into `out_dir` with optional
 /// 8 MiB streaming hole-punching (`--punch-hole`).
+///
+/// Stages the complete extracted tree inside a private `0700` temporary directory before
+/// committing: fresh `out_dir` targets commit via a single atomic `renameat`, while
+/// pre-existing `out_dir` targets stage completely before replacing entries and roll back
+/// any partial commits on failure. Enforces `0700` on `out_dir` and all target subdirectories
+/// (including pre-existing directories).
 pub fn extract_verified_dir(
     src: &mut File,
     summary: &PackSummary,
@@ -1774,78 +2413,62 @@ pub fn extract_verified_dir(
         ensure_unsealed_for_punch_hole(src)?;
     }
 
-    let root_dir = ensure_out_dir(out_dir, &summary.entries)?;
-    if opts.mode == ExtractMode::Force0600 {
-        root_dir.set_permissions(Permissions::from_mode(0o700))?;
-    }
-
+    let target = resolve_out_dir_target(out_dir)?;
     let mut reader = ArchiveReader::from_file(src)?;
     let mut puncher = HolePunchTracker::new(opts.punch_hole)?;
-    let payload_start = (HEADER_LEN as u64)
-        .checked_add(summary.entry_table_len)
-        .ok_or(LuopackError::IntegerOverflow("payload_start"))?;
 
-    for (idx, entry) in summary.entries.iter().enumerate() {
-        let (parent_holder, leaf) = ensure_parent_dir(root_dir.as_raw_fd(), &entry.path)?;
-        let parent_fd = parent_holder
-            .as_ref()
-            .map_or(root_dir.as_raw_fd(), |f| f.as_raw_fd());
-        let leaf_c = str_to_cstring(leaf)?;
-
-        if let Some(meta) = probe_at_nofollow(parent_fd, &leaf_c)? {
-            if meta.file_type().is_symlink() {
-                return Err(LuopackError::UnsafeFilesystem(format!(
-                    "refusing pre-existing symlink at target '{}'",
-                    entry.path
-                )));
+    match target {
+        OutDirTarget::Missing { parent_fd, leaf } => {
+            let mut stage = StageDir::create(parent_fd.as_raw_fd())?;
+            stage_all_entries(
+                stage.raw_fd(),
+                &mut reader,
+                &mut puncher,
+                summary,
+                opts.mode,
+                &mut stage.files,
+                &mut stage.dirs,
+            )?;
+            // SAFETY: `parent_fd` is an open `O_NOFOLLOW` directory FD and both names are valid C strings.
+            let rc = unsafe {
+                renameat(
+                    parent_fd.as_raw_fd(),
+                    stage.name.as_ptr(),
+                    parent_fd.as_raw_fd(),
+                    leaf.as_ptr(),
+                )
+            };
+            if rc < 0 {
+                return Err(LuopackError::Io(io::Error::last_os_error()));
             }
-            if !meta.file_type().is_file() {
-                return Err(LuopackError::UnsafeFilesystem(format!(
-                    "refusing non-regular existing target '{}'",
-                    entry.path
-                )));
-            }
-        }
-
-        let (mut tmp_file, tmp_c, mut guard) =
-            create_unique_temp_file(parent_fd, idx as u64, false)?;
-        let entry_start = payload_start
-            .checked_add(entry.payload_offset)
-            .ok_or(LuopackError::IntegerOverflow("entry payload start"))?;
-        reader.seek_to(entry_start)?;
-
-        let mut write_hasher = Sha256::new();
-        reader.stream_range_with_punch(entry.payload_len, &mut puncher, |chunk| {
-            write_hasher.update(chunk);
-            tmp_file.write_all(chunk)?;
+            stage.disarm();
             Ok(())
-        })?;
-        let written_sha = write_hasher.finalize();
-        if written_sha != entry.payload_sha256 {
-            return Err(LuopackError::ChecksumMismatch {
-                context: format!("extract verification of '{}'", entry.path),
-                expected: entry.payload_sha256,
-                actual: written_sha,
-            });
         }
+        OutDirTarget::Existing(root_dir) => {
+            preflight_existing_tree(root_dir.as_raw_fd(), &summary.entries)?;
+            // Enforce 0700 unconditionally on pre-existing output directories so checkpoint
+            // filenames are never exposed under 0755/0777 even under PreserveClamped.
+            root_dir.set_permissions(Permissions::from_mode(0o700))?;
 
-        let target_mode = match opts.mode {
-            ExtractMode::PreserveClamped => clamp_regular_mode(entry.mode),
-            ExtractMode::Force0600 => 0o600,
-        };
-        tmp_file.set_permissions(Permissions::from_mode(target_mode))?;
-        drop(tmp_file);
-
-        // SAFETY: `parent_fd` is open and `tmp_c`/`leaf_c` are valid NUL-terminated C strings.
-        let rc = unsafe { renameat(parent_fd, tmp_c.as_ptr(), parent_fd, leaf_c.as_ptr()) };
-        if rc < 0 {
-            return Err(LuopackError::Io(io::Error::last_os_error()));
+            let avoid_top_names: BTreeSet<&str> = summary
+                .entries
+                .iter()
+                .filter_map(|e| e.path.split('/').next())
+                .collect();
+            let mut overlay = OverlayStage::create(root_dir.as_raw_fd(), &avoid_top_names)?;
+            stage_all_entries(
+                overlay.new_raw_fd(),
+                &mut reader,
+                &mut puncher,
+                summary,
+                opts.mode,
+                &mut overlay.new_files,
+                &mut overlay.new_dirs,
+            )?;
+            commit_overlay_into_dir(root_dir.as_raw_fd(), &mut overlay, &summary.entries)?;
+            overlay.cleanup_now()
         }
-        guard.disarm();
     }
-
-    reader.punch_remaining(&mut puncher)?;
-    Ok(())
 }
 
 /// Verify and extract a `LUOPACK1` archive from `src` with full options (mode and `--punch-hole`).
@@ -2210,5 +2833,167 @@ mod tests {
             verify_archive_bytes(&suid_arc),
             Err(LuopackError::InvalidManifest(_))
         ));
+    }
+
+    #[test]
+    fn verify_and_unlink_matching_file_refuses_swapped_inode_or_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base = PathBuf::from(format!(
+            "/tmp/luopack-unlink-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let dir_fd = open_dir_nofollow(&base, "test dir").expect("open dir");
+
+        // 1. Swapped regular file (atomic rename over target while original FD is still open).
+        let target = base.join("victim.img");
+        std::fs::write(&target, b"original-packed").unwrap();
+        let leaf_c = str_to_cstring("victim.img").unwrap();
+        let src_file = openat_raw(
+            dir_fd.as_raw_fd(),
+            &leaf_c,
+            O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+            0,
+        )
+        .expect("open original");
+
+        let replacement = base.join("replacement.tmp");
+        std::fs::write(&replacement, b"NEW-UNPACKED-DATA").unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+
+        let err =
+            verify_and_unlink_matching_file(dir_fd.as_raw_fd(), &leaf_c, &src_file, "victim.img")
+                .expect_err("must refuse to unlink swapped inode");
+        assert!(matches!(err, LuopackError::UnsafeFilesystem(_)));
+        // Replacement file must remain completely untouched!
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW-UNPACKED-DATA");
+        drop(src_file);
+
+        // 2. Swapped with a symlink while original FD is open -> must refuse and preserve symlink.
+        let src_file2 = openat_raw(
+            dir_fd.as_raw_fd(),
+            &leaf_c,
+            O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+            0,
+        )
+        .expect("open replacement");
+        std::fs::remove_file(&target).unwrap();
+        symlink("/etc/hostname", &target).unwrap();
+        let err =
+            verify_and_unlink_matching_file(dir_fd.as_raw_fd(), &leaf_c, &src_file2, "victim.img")
+                .expect_err("must refuse to unlink swapped symlink");
+        assert!(matches!(err, LuopackError::UnsafeFilesystem(_)));
+        assert!(
+            std::fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        drop(src_file2);
+        std::fs::remove_file(&target).unwrap();
+
+        // 3. Unchanged file with matching (dev, ino) -> unlinks cleanly while FD stays open.
+        std::fs::write(&target, b"unchanged").unwrap();
+        let src_file3 = openat_raw(
+            dir_fd.as_raw_fd(),
+            &leaf_c,
+            O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+            0,
+        )
+        .expect("open unchanged");
+        verify_and_unlink_matching_file(dir_fd.as_raw_fd(), &leaf_c, &src_file3, "victim.img")
+            .expect("matching inode must unlink");
+        assert!(!target.exists());
+        drop(src_file3);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn commit_overlay_rolls_back_replaced_files_and_created_dirs_on_failure() {
+        use std::os::unix::fs::symlink;
+
+        let base = PathBuf::from(format!(
+            "/tmp/luopack-overlay-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("create base");
+        std::fs::write(base.join("a.img"), b"ORIGINAL-A").unwrap();
+        // Entry #3 will collide with a symlink introduced right before Phase 2 commit.
+        symlink("/tmp/does-not-matter", base.join("z.img")).unwrap();
+
+        let root_dir = open_dir_nofollow(&base, "root").expect("open root");
+        let entries = vec![
+            EntryMeta {
+                path: "a.img".into(),
+                mode: 0o600,
+                payload_offset: 0,
+                payload_len: 5,
+                payload_sha256: [0u8; 32],
+            },
+            EntryMeta {
+                path: "newdir/b.img".into(),
+                mode: 0o600,
+                payload_offset: 5,
+                payload_len: 5,
+                payload_sha256: [0u8; 32],
+            },
+            EntryMeta {
+                path: "z.img".into(),
+                mode: 0o600,
+                payload_offset: 10,
+                payload_len: 5,
+                payload_sha256: [0u8; 32],
+            },
+        ];
+
+        {
+            let mut overlay =
+                OverlayStage::create(root_dir.as_raw_fd(), &BTreeSet::new()).expect("overlay");
+            let new_fd = overlay.new_raw_fd();
+            for (rel, body) in [
+                ("a.img", b"NEW-A".as_slice()),
+                ("newdir/b.img", b"NEW-B".as_slice()),
+                ("z.img", b"NEW-Z".as_slice()),
+            ] {
+                let (p, leaf) = ensure_dir_chain(new_fd, rel, &mut overlay.new_dirs).unwrap();
+                let pfd = p.as_ref().map_or(new_fd, |f| f.as_raw_fd());
+                let leaf_c = str_to_cstring(leaf).unwrap();
+                let mut f = openat_raw(
+                    pfd,
+                    &leaf_c,
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    0o600,
+                )
+                .unwrap();
+                f.write_all(body).unwrap();
+                overlay.new_files.push(rel.to_string());
+            }
+
+            let err = commit_overlay_into_dir(root_dir.as_raw_fd(), &mut overlay, &entries)
+                .expect_err("Phase 2 collision on z.img must fail and roll back");
+            assert!(matches!(err, LuopackError::UnsafeFilesystem(_)));
+        }
+
+        // a.img MUST be restored to ORIGINAL-A, newdir/ MUST be removed, and no stage dir left!
+        assert_eq!(std::fs::read(base.join("a.img")).unwrap(), b"ORIGINAL-A");
+        assert!(!base.join("newdir").exists());
+        let names: Vec<String> = std::fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.starts_with(".luopack.stage.")));
+        assert_eq!(names.len(), 2); // only a.img and z.img
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -3,11 +3,11 @@
 
 use luo_rs::luopack::{
     ExtractMode, HEADER_LEN, LUOPACK_MAGIC, LuopackError, PackDirOptions, STREAM_ENTRY_NAME,
-    StreamPackOptions, UnpackOptions, extract_verified_stream_to_path, pack_dir_to_archive_path,
-    pack_dir_to_memfd_with_options, pack_dir_to_sealed_memfd, pack_stream_to_memfd,
-    preflight_unpack_stream, unpack_archive_path_to_dir, unpack_file_to_dir,
-    unpack_memfd_to_dir_with_options, unpack_stream_from_memfd, verify_archive_bytes,
-    verify_archive_file,
+    StreamPackOptions, UnpackOptions, extract_verified_dir, extract_verified_stream_to_path,
+    pack_dir_to_archive_path, pack_dir_to_memfd_with_options, pack_dir_to_sealed_memfd,
+    pack_stream_to_memfd, preflight_unpack_dir, preflight_unpack_stream,
+    unpack_archive_path_to_dir, unpack_file_to_dir, unpack_memfd_to_dir_with_options,
+    unpack_stream_from_memfd, verify_archive_bytes, verify_archive_file, verify_archive_path,
 };
 use luo_rs::sha256::{Sha256, hex};
 use luo_rs::{
@@ -1060,4 +1060,216 @@ fn luo_stash_cli_rejects_incompatible_flags_and_missing_fdstore_env() {
             );
         }
     }
+
+    // 5. --help documents --unlink-source destructive-streaming semantics cleanly with exit 0.
+    let help = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run luo-stash --help");
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_out.contains("--unlink-source") && help_out.contains("Destructive-streaming"),
+        "help must warn about --unlink-source destructive-streaming semantics:\n{help_out}"
+    );
+}
+
+#[test]
+fn refuses_symlinked_parent_directories_for_pack_unpack_and_stream_paths() {
+    let tmp = TempDir::new("parent-symlinks");
+    let real_parent = tmp.path().join("real-parent");
+    fs::create_dir(&real_parent).unwrap();
+    let link_parent = tmp.path().join("link-parent");
+    symlink(&real_parent, &link_parent).unwrap();
+
+    // Real source dir & valid archive for testing.
+    let real_src = real_parent.join("src");
+    fs::create_dir(&real_src).unwrap();
+    write_file_mode(&real_src.join("a.img"), b"hello-world", 0o600);
+    let real_arc = real_parent.join("valid.luopack");
+    pack_dir_to_archive_path(&real_src, &real_arc).expect("pack real archive");
+
+    // 1. pack_dir through symlinked parent -> UnsafeFilesystem.
+    let err = pack_dir_to_sealed_memfd(&link_parent.join("src"), "luopack1-link-src")
+        .expect_err("symlinked parent on source dir must fail");
+    assert!(matches!(err, LuopackError::UnsafeFilesystem(_)));
+
+    // 2. pack_dir_to_archive_path through symlinked parent -> UnsafeFilesystem.
+    let err = pack_dir_to_archive_path(&real_src, &link_parent.join("out.luopack"))
+        .expect_err("symlinked parent on archive output must fail");
+    assert!(matches!(err, LuopackError::UnsafeFilesystem(_)));
+    assert!(!real_parent.join("out.luopack").exists());
+
+    // 3. verify_archive_path / unpack_archive_path_to_dir through symlinked parent -> UnsafeFilesystem.
+    let err = verify_archive_path(&link_parent.join("valid.luopack"))
+        .expect_err("symlinked parent on archive input must fail");
+    assert!(matches!(err, LuopackError::UnsafeFilesystem(_)));
+
+    // 4. unpack into NON-EXISTENT child under symlinked parent -> UnsafeFilesystem, dir NOT created!
+    let err = unpack_archive_path_to_dir(
+        &real_arc,
+        &link_parent.join("new-out"),
+        ExtractMode::PreserveClamped,
+    )
+    .expect_err("symlinked parent on missing out_dir must fail");
+    assert!(matches!(err, LuopackError::UnsafeFilesystem(_)));
+    assert!(!real_parent.join("new-out").exists());
+
+    // 5. unpack into PRE-EXISTING child under symlinked parent -> UnsafeFilesystem, zero writes!
+    let pre_out = real_parent.join("existing-out");
+    fs::create_dir(&pre_out).unwrap();
+    let err = unpack_archive_path_to_dir(
+        &real_arc,
+        &link_parent.join("existing-out"),
+        ExtractMode::PreserveClamped,
+    )
+    .expect_err("symlinked parent on existing out_dir must fail");
+    assert!(matches!(err, LuopackError::UnsafeFilesystem(_)));
+    assert_dir_empty_or_absent(&pre_out);
+
+    // 6. extract_verified_stream_to_path through symlinked parent -> UnsafeFilesystem, zero writes!
+    let mut input = Cursor::new(b"stream-bytes".as_slice());
+    let (mut smfd, _) = pack_stream_to_memfd(
+        &mut input,
+        "luopack1-link-stream",
+        StreamPackOptions::default(),
+    )
+    .expect("pack stream");
+    let pre = preflight_unpack_stream(&mut smfd, false).expect("preflight");
+    let err =
+        extract_verified_stream_to_path(&mut smfd, &pre, &link_parent.join("criu.out"), false)
+            .expect_err("symlinked parent on stream output must fail");
+    assert!(matches!(err, LuopackError::UnsafeFilesystem(_)));
+    assert!(!real_parent.join("criu.out").exists());
+}
+
+#[test]
+fn preserve_clamped_enforces_0700_on_preexisting_root_and_subdirectories() {
+    let tmp = TempDir::new("preexisting-dir-mode");
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    write_file_mode(&src.join("root.img"), b"root-data", 0o640);
+    write_file_mode(&src.join("sub/nested/leaf.img"), b"leaf-data", 0o644);
+
+    let (mut mfd, _) = pack_dir_to_sealed_memfd(&src, "luopack1-dirmode").expect("pack");
+
+    for mode in [ExtractMode::PreserveClamped, ExtractMode::Force0600] {
+        let out = tmp.path().join(format!("out-{mode:?}"));
+        let sub = out.join("sub");
+        let nested = sub.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        // Deliberately pre-create overly permissive 0755 / 0777 directories!
+        fs::set_permissions(&out, Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&sub, Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&nested, Permissions::from_mode(0o755)).unwrap();
+
+        unpack_file_to_dir(&mut mfd, &out, mode).expect("unpack into pre-existing permissive dirs");
+
+        for dir in [&out, &sub, &nested] {
+            let perm = fs::metadata(dir).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                perm,
+                0o700,
+                "directory {} must be clamped to 0700 under {mode:?}, got 0o{perm:o}",
+                dir.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn mid_extraction_error_leaves_zero_partial_files_and_preserves_existing_tree() {
+    use std::io::{Seek, SeekFrom};
+
+    let tmp = TempDir::new("atomic-extract-failure");
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    write_file_mode(&src.join("a.img"), &deterministic_bytes(8192, 1), 0o600);
+    write_file_mode(&src.join("sub/b.img"), &deterministic_bytes(8192, 2), 0o600);
+
+    // 1. Fresh out_dir: corrupt entry #2 payload AFTER preflight -> out_dir must NOT exist and
+    //    no .luopack.stage.* directory may remain in out_dir's parent!
+    let (mut mfd1, _) = pack_dir_to_memfd_with_options(
+        &src,
+        "luopack1-atomic-fresh",
+        PackDirOptions {
+            seal: false,
+            unlink_source: false,
+        },
+    )
+    .expect("pack unsealed");
+    let fresh_out = tmp.path().join("fresh-out");
+    let summary1 = preflight_unpack_dir(&mut mfd1, &fresh_out, false).expect("preflight");
+    let b_offset =
+        (HEADER_LEN as u64) + summary1.entry_table_len + summary1.entries[1].payload_offset;
+    mfd1.seek(SeekFrom::Start(b_offset)).unwrap();
+    mfd1.write_all(&[0xFF]).unwrap();
+
+    let err = extract_verified_dir(
+        &mut mfd1,
+        &summary1,
+        &fresh_out,
+        UnpackOptions {
+            mode: ExtractMode::PreserveClamped,
+            punch_hole: false,
+        },
+    )
+    .expect_err("mid-extraction checksum mismatch on entry #2 must fail");
+    assert!(matches!(err, LuopackError::ChecksumMismatch { .. }));
+    assert!(
+        !fresh_out.exists(),
+        "failed extraction into fresh out_dir must not create partial out_dir"
+    );
+    let parent_leftovers: Vec<String> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".luopack.stage."))
+        .collect();
+    assert!(
+        parent_leftovers.is_empty(),
+        "leftover staging dirs after fresh extract failure: {parent_leftovers:?}"
+    );
+
+    // 2. Pre-existing out_dir with existing a.img -> mid-extraction error on entry #2 must NOT
+    //    overwrite a.img, must NOT create sub/, and must leave ZERO .luopack.stage.* dirs!
+    let (mut mfd2, _) = pack_dir_to_memfd_with_options(
+        &src,
+        "luopack1-atomic-existing",
+        PackDirOptions {
+            seal: false,
+            unlink_source: false,
+        },
+    )
+    .expect("pack unsealed 2");
+    let existing_out = tmp.path().join("existing-out");
+    fs::create_dir(&existing_out).unwrap();
+    fs::write(existing_out.join("a.img"), b"PREVIOUS-GOOD-A").unwrap();
+    let summary2 = preflight_unpack_dir(&mut mfd2, &existing_out, false).expect("preflight 2");
+    let b_offset2 =
+        (HEADER_LEN as u64) + summary2.entry_table_len + summary2.entries[1].payload_offset;
+    mfd2.seek(SeekFrom::Start(b_offset2)).unwrap();
+    mfd2.write_all(&[0xEE]).unwrap();
+
+    let err = extract_verified_dir(
+        &mut mfd2,
+        &summary2,
+        &existing_out,
+        UnpackOptions {
+            mode: ExtractMode::PreserveClamped,
+            punch_hole: false,
+        },
+    )
+    .expect_err("mid-extraction checksum mismatch on pre-existing out_dir must fail");
+    assert!(matches!(err, LuopackError::ChecksumMismatch { .. }));
+    assert_eq!(
+        fs::read(existing_out.join("a.img")).unwrap(),
+        b"PREVIOUS-GOOD-A",
+        "pre-existing a.img must remain untouched when a later entry fails"
+    );
+    assert!(!existing_out.join("sub").exists());
+    let leftovers: Vec<String> = fs::read_dir(&existing_out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(leftovers, vec!["a.img".to_string()]);
 }

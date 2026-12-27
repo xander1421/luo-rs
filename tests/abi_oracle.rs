@@ -11,25 +11,43 @@ fn has_liveupdate_get_name(header: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn locate_uapi_liveupdate_header() -> Option<PathBuf> {
-    if let Ok(inc) = std::env::var("LUO_UAPI_INCLUDE") {
+enum HeaderSource {
+    /// Use system `/usr/include/linux/liveupdate.h` directly without an extra `-I` dir.
+    System,
+    /// Stage this explicit `liveupdate.h` header in a temporary `-I` dir.
+    Staged(PathBuf),
+}
+
+fn locate_uapi_liveupdate_header() -> Result<HeaderSource, String> {
+    if let Ok(inc) = std::env::var("LUO_UAPI_INCLUDE")
+        && !inc.is_empty()
+    {
         let p = PathBuf::from(&inc).join("linux/liveupdate.h");
         if has_liveupdate_get_name(&p) {
-            return Some(p);
+            return Ok(HeaderSource::Staged(p));
         }
         let direct = PathBuf::from(&inc);
         if has_liveupdate_get_name(&direct) {
-            return Some(direct);
+            return Ok(HeaderSource::Staged(direct));
         }
+        return Err(format!(
+            "LUO_UAPI_INCLUDE='{inc}' does not contain Linux 7.4+ <linux/liveupdate.h> with \
+             LIVEUPDATE_SESSION_GET_NAME; point LUO_UAPI_INCLUDE=/path/to/linux/usr/include \
+             (generated with `make headers_install`)"
+        ));
     }
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let candidates = [
-        PathBuf::from("/usr/include/linux/liveupdate.h"),
-        manifest_dir.join("../linux-liveupdate/include/uapi/linux/liveupdate.h"),
-        PathBuf::from("/home/alex/Projects/linux-liveupdate/include/uapi/linux/liveupdate.h"),
-    ];
-    candidates.into_iter().find(|p| has_liveupdate_get_name(p))
+    let sys_hdr = Path::new("/usr/include/linux/liveupdate.h");
+    if has_liveupdate_get_name(sys_hdr) {
+        return Ok(HeaderSource::System);
+    }
+
+    Err(
+        "Linux 7.4+ <linux/liveupdate.h> with LIVEUPDATE_SESSION_GET_NAME not found in \
+         /usr/include/linux/liveupdate.h; install Linux 7.4+ UAPI headers or set \
+         LUO_UAPI_INCLUDE=/path/to/linux/usr/include"
+            .to_string(),
+    )
 }
 
 #[test]
@@ -41,6 +59,8 @@ fn compile_and_run_c_abi_oracle() {
         "missing C ABI oracle at {}",
         oracle_src.display()
     );
+
+    let header_source = locate_uapi_liveupdate_header().unwrap_or_else(|msg| panic!("{msg}"));
 
     let tmp_dir = PathBuf::from(format!(
         "/tmp/luo-rs-abi-oracle-test-{}-{}",
@@ -59,12 +79,7 @@ fn compile_and_run_c_abi_oracle() {
         oracle_src.to_string_lossy().into_owned(),
     ];
 
-    let sys_hdr = Path::new("/usr/include/linux/liveupdate.h");
-    if !has_liveupdate_get_name(sys_hdr) {
-        let uapi_hdr = locate_uapi_liveupdate_header().expect(
-            "Linux 7.4+ <linux/liveupdate.h> with LIVEUPDATE_SESSION_GET_NAME not found; \
-             set LUO_UAPI_INCLUDE or install Linux 7.4+ headers",
-        );
+    if let HeaderSource::Staged(uapi_hdr) = header_source {
         // Stage ONLY linux/liveupdate.h in a temporary include dir so system <linux/types.h>
         // and libc headers remain authoritative (avoiding kernel-internal #warning).
         let inc_linux = tmp_dir.join("inc/linux");

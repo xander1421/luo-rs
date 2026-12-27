@@ -5,7 +5,7 @@ Zero-dependency Rust interface for the Linux Live Update Orchestrator (`/dev/liv
 ## Components
 
 - `luo_rs` library (`src/lib.rs`, `src/sha256.rs`, `src/luopack.rs`):
-  - Exact Linux `0xBA` ioctl bindings (`CREATE_SESSION`, `RETRIEVE_SESSION`, `PRESERVE_FD`, `RETRIEVE_FD`, `FINISH`, `GET_NAME`) with compile-time `sizeof`, `alignof`, and `offset_of!` assertions cross-checked against `<uapi/linux/liveupdate.h>` and libc headers via `tests/abi_oracle.c` (compiled and run automatically by `cargo test`).
+  - Exact Linux `0xBA` ioctl bindings (`CREATE_SESSION`, `RETRIEVE_SESSION`, `PRESERVE_FD`, `RETRIEVE_FD`, `FINISH`, `GET_NAME`) with compile-time `sizeof`, `alignof`, and `offset_of!` assertions cross-checked against `<uapi/linux/liveupdate.h>` and libc headers via `tests/abi_oracle.c` (compiled and run automatically by `cargo test`; requires Linux 7.4+ UAPI headers and a C compiler, configurable via `LUO_UAPI_INCLUDE` and `CC`).
   - `LuoSession::from_owned_fd(fd)` (safe), `unsafe fn LuoSession::from_systemd(fd_name)` (single-claim inherited `LISTEN_FDS` adoption with `FD_CLOEXEC` enforcement and `LISTEN_FDS <= 4096` safety cap), and strict UTF-8 `LuoSession::name()`.
   - `sd_fdstore_enabled()` / `sd_fdstore_max()` (verifies `$NOTIFY_SOCKET` + `$FDSTORE > 0`), `sd_notify_fdstore`, `sd_notify_fdstore_file` (Mode 1 `FileDescriptorStorePreserve=yes` without `LUOSession=`), `sd_notify_fdstore_remove`, `sd_notify_ready`, `sd_notify_ready_with_status`, and `sd_notify_barrier` (`BARRIER=1` pipe-EOF synchronization).
   - `create_memfd(name)` (`MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL` with `EINVAL` fallback), `seal_memfd_immutable`, `get_memfd_seals`, `punch_hole`, `shred_memfd`, `set_non_dumpable` (`PR_SET_DUMPABLE=0`), `kernel_init_on_free_enabled` / `cmdline_has_init_on_free` (`/proc/cmdline` token-exact `init_on_free=1` hygiene check), and RAII zero-copy `MappedMemfd` (`unsafe MappedMemfd::map`, safe `MappedMemfd::map_sealed_readonly` enforcing `F_SEAL_WRITE | F_SEAL_SHRINK` and EOF bounds, and `madvise_dontdump` via `MADV_DONTDUMP`).
@@ -29,17 +29,19 @@ Zero-dependency Rust interface for the Linux Live Update Orchestrator (`/dev/liv
 
 ## Verification
 
-Requires Rust `>= 1.88` (edition 2024).
+Requires:
+- Rust `>= 1.88` (edition 2024)
+- A C compiler (`CC`, defaults to `gcc`) and Linux 7.4+ UAPI headers (`<linux/liveupdate.h>` with `LIVEUPDATE_SESSION_GET_NAME`) for `tests/abi_oracle.rs`, either installed under `/usr/include` or exported via `LUO_UAPI_INCLUDE=/path/to/linux/usr/include` (generated with `make headers_install`).
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
-cargo test
-cargo test --target x86_64-unknown-linux-musl
+LUO_UAPI_INCLUDE=/path/to/linux/usr/include cargo test   # omit LUO_UAPI_INCLUDE if /usr/include has Linux 7.4+ headers; override compiler with CC=
+LUO_UAPI_INCLUDE=/path/to/linux/usr/include cargo test --target x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
 
-# Real C ABI oracle against Linux 7.4+ UAPI headers (install with `make headers_install`):
-gcc -Wall -Wextra -Werror -I/path/to/linux-hdr/include tests/abi_oracle.c -o /tmp/abi_oracle && /tmp/abi_oracle
+# Standalone C ABI oracle against Linux 7.4+ UAPI headers:
+gcc -Wall -Wextra -Werror -I/path/to/linux/usr/include tests/abi_oracle.c -o /tmp/abi_oracle && /tmp/abi_oracle
 ```
 
 Verified on:

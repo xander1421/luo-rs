@@ -10,8 +10,7 @@ StartLimitBurst=5
 # (Type=simple defaults to NotifyAccess=none; see systemd.service(5) and sd_notify(3)).
 Type=notify
 NotifyAccess=main
-# Install binary to /usr/local/sbin/luo-warmcache (or update path if installed under /usr/local/bin).
-ExecStart=/usr/local/sbin/luo-warmcache systemd-daemon warm-cache 64
+ExecStart=/usr/local/bin/luo-warmcache systemd-daemon warm-cache 64
 LUOSession=warm-cache
 FileDescriptorStorePreserve=yes
 FileDescriptorStoreMax=4
